@@ -108,21 +108,19 @@ Resolve starts only when you create a PMV or explicitly run the compatibility ch
 
 ## Running on Linux
 
-The Linux companion defaults to FFmpeg. Use Python 3.11 or newer and install an FFmpeg build with ffprobe, libx264, libx265, and libsvtav1. Windows still defaults to Resolve Studio. Set `PMV_RENDERER=ffmpeg` or `PMV_RENDERER=resolve` to choose explicitly.
+The Linux companion defaults to FFmpeg. Install an FFmpeg build with ffprobe, libx264, libx265, and libsvtav1. Windows still defaults to Resolve Studio. Set `PMV_RENDERER=ffmpeg` or `PMV_RENDERER=resolve` to choose explicitly.
 
 ### Native desktop
 
-Run these commands from the extension repository on the computer that will render:
+Install `uv` on the computer that will render, then start the companion from the extension checkout. The launcher uses `uv` to select Python 3.11 or newer and install the dependencies from `companion/requirements.txt`. [uv installation guide](https://docs.astral.sh/uv/getting-started/installation/)
 
 ```sh
-python3 -m venv companion/.venv
-companion/.venv/bin/python -m pip install -r companion/requirements.txt
 ./companion/start-companion.sh
 ```
 
 The launcher listens on `127.0.0.1:8765` and stores a persistent token in `${XDG_CONFIG_HOME:-$HOME/.config}/cove-pmv-maker/token`. You can supply an existing token with `COVE_PMV_TOKEN` and set a different bind address with `COVE_PMV_HOST` or `--host`. Enter the token in Cove’s **External** companion settings, then run **Check renderer** and **Run renderer compatibility check**. FFmpeg saves its validation marker in `PMV_STATE_DIR`, or under `${XDG_STATE_HOME:-$HOME/.local/state}/cove-pmv-maker` by default.
 
-For a systemd user service, place the checkout at `~/.local/share/cove-auto-pmv-maker` or edit the two installation paths in `companion/cove-pmv-maker.service`. Copy the unit into `~/.config/systemd/user/`, put any bind/encoder overrides in `~/.config/cove-pmv-maker/environment`, then run:
+For a systemd user service, place the checkout at `~/.local/share/cove-auto-pmv-maker` or edit the two installation paths in `companion/cove-pmv-maker.service`. The unit looks for `uv` in `~/.local/bin` and the system bin directories. Copy the unit into `~/.config/systemd/user/`, put any bind/encoder overrides in `~/.config/cove-pmv-maker/environment`, then run the following commands.
 
 ```sh
 systemctl --user daemon-reload
@@ -147,7 +145,7 @@ On an RTX 2070 Super, use `PMV_HW_ENCODER=nvenc` and choose H.264 or H.265 for G
 
 ### Docker companion
 
-Build with the `companion/` directory as context. Create a private `pmv.env` file with `COVE_PMV_TOKEN` set to a random value of at least 24 characters. Create the host state directory before starting the container and give UID 1000 write access to it and the export directory.
+Build with the `companion/` directory as context. The image installs the companion dependencies with `uv` at build time. Create a private `pmv.env` file with `COVE_PMV_TOKEN` set to a random value of at least 24 characters. Create the host state directory before starting the container and give UID 1000 write access to it and the export directory.
 
 ```sh
 docker build -t cove-pmv-companion companion
@@ -166,10 +164,10 @@ FFmpeg uses lossless intermediates on temporary storage. Set `TMPDIR` to a writa
 
 ### Shotcut project from a generated video
 
-Select **Save Shotcut project (.mlt)** in the job options to save it beside the MP4. You can also export one after rendering:
+Select **Save Shotcut project (.mlt)** in the job options to save it beside the MP4. You can also export one after rendering.
 
 ```sh
-companion/.venv/bin/python companion/shotcut.py '/path/to/generated.mp4'
+uv run --no-project --python '>=3.11' python companion/shotcut.py '/path/to/generated.mp4'
 ```
 
 Keep the MP4 and the MLT file together. Shotcut opens the rendered video as individually trimmable timeline clips and places the finished mix on an audio track. The exporter uses cut times from the adjacent `.settings.json` receipt when available. With only an MP4, it estimates cuts using scene detection. Use `--scene-threshold` to tune detection, or add `--edl generated.edl` for a CMX3600 video cut list. The effects and pane compositions remain baked into the video, so editing individual source layers requires the original source footage and edit plan.
