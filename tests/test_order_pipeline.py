@@ -1,3 +1,4 @@
+import os
 import sys
 import tempfile
 import threading
@@ -9,11 +10,17 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).parents[1] / 'companion'))
 import server
+import renderers.resolve as resolve_backend
 from engine import Clip
 from creative_edit import FEATURES
 
 
 class PipelineTests(unittest.TestCase):
+    def setUp(self):
+        backend = patch.dict(os.environ, {"PMV_RENDERER": "resolve"})
+        backend.start()
+        self.addCleanup(backend.stop)
+
     def test_prepare_overlaps_render_but_both_stages_are_bounded(self):
         with tempfile.TemporaryDirectory() as folder, ExitStack() as mocks:
             root = Path(folder)
@@ -49,8 +56,9 @@ class PipelineTests(unittest.TestCase):
                 self.assertTrue(Path(mix).is_file())
                 Path(output).write_bytes(b'rendered')
                 active['render'] -= 1
-            for name, effect in [('prepare_audio', prepare), ('mix_audio', mix), ('run_resolve_worker', render)]:
+            for name, effect in [('prepare_audio', prepare), ('mix_audio', mix)]:
                 mocks.enter_context(patch.object(server, name, side_effect=effect))
+            mocks.enter_context(patch.object(resolve_backend, 'run_resolve_worker', side_effect=render))
             mocks.enter_context(patch.object(server, 'health', return_value={'ok': True}))
             mocks.enter_context(patch.object(server, 'audio_duration', return_value=2))
             mocks.enter_context(patch.object(server, 'beat_grid', return_value=[0, 2]))

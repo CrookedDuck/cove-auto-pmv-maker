@@ -9,7 +9,6 @@ import importlib
 import importlib.util
 import json
 import os
-import queue
 import re
 import shutil
 import subprocess
@@ -19,7 +18,6 @@ import time
 import traceback
 import uuid
 from contextlib import contextmanager
-from collections import deque
 from dataclasses import asdict
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -30,7 +28,7 @@ from engine import audio_duration, beat_grid, choose_format, edit_plan, layout_m
 from creative_edit import FEATURES, enabled, direct, prepare_creative_clips
 from transition_edit import TRANSITIONS, prepare_transitions
 from media_compat import needs_reencode, prepare_resolve_clips
-from resolve_adapter import VALIDATION, VALIDATION_SCHEMA, connect, select_render_profile
+from renderers.base import RenderRequest, get_renderer, renderer_name
 
 JOBS = {}
 SUBMISSION_IDS = {}
@@ -240,12 +238,20 @@ def validate_resolve():
             traceback.print_exc()
 
 
+def connect(**kwargs):
+    from resolve_adapter import connect as resolve_connect
+    return resolve_connect(**kwargs)
+
+
 def health(*, allow_launch=False):
     if DEPENDENCIES["state"] != "ready":
         return {"ok": False, "error": DEPENDENCIES["message"]}
     missing = [tool for tool in ("ffmpeg", "ffprobe") if shutil.which(tool) is None]
     if missing:
         return {"ok": False, "error": "Missing tools: " + ", ".join(missing)}
+    if renderer_name() == "ffmpeg":
+        return get_renderer().health()
+    from resolve_adapter import VALIDATION, VALIDATION_SCHEMA
     try:
         resolve = connect(require_validation=False, allow_launch=allow_launch)
         product = resolve.GetProductName()
@@ -258,7 +264,8 @@ def health(*, allow_launch=False):
             marker = {}
         validated = marker.get("product") == product and marker.get("version") == version and marker.get("schema") == VALIDATION_SCHEMA
         return {"ok": True, "validated": validated, "product": product, "version": version,
-                "ytDlp": importlib.util.find_spec("yt_dlp") is not None}
+                "ytDlp": importlib.util.find_spec("yt_dlp") is not None,
+                "renderer": "resolve", "supportsDrp": True}
     except Exception as exc:
         return {"ok": False, "error": str(exc)}
 
@@ -279,14 +286,15 @@ def watch_parent(pid):
 
 
 def preflight(payload):
+    using_resolve = renderer_name() == "resolve"
     sources = payload.get("sources") or []
     if not sources:
         raise ValueError("Select at least one source video")
     for source in sources:
         path = source.get("path", "")
         if not Path(path).is_file():
-            raise ValueError("Resolve cannot read source: " + path)
-        if needs_reencode(path) and not (payload.get("options") or {}).get("reencodeIncompatibleContainers", True):
+            raise ValueError(("Resolve" if using_resolve else "Companion") + " cannot read source: " + path)
+        if using_resolve and needs_reencode(path) and not (payload.get("options") or {}).get("reencodeIncompatibleContainers", True):
             raise ValueError("Resolve cannot import Windows Media source while re-encoding is disabled: " + path)
     audio = payload.get("audio") or {}
     if audio.get("kind") == "youtube":
@@ -295,7 +303,7 @@ def preflight(payload):
     elif audio.get("kind") == "upload":
         audio["path"] = str(uploaded_song(audio.get("uploadId")))
     elif not Path(audio.get("path", "")).is_file():
-        raise ValueError("Resolve cannot read backing audio: " + audio.get("path", ""))
+        raise ValueError(("Resolve" if using_resolve else "Companion") + " cannot read backing audio: " + audio.get("path", ""))
     folder = Path(payload.get("outputFolder") or "")
     if not folder.is_absolute():
         raise ValueError("Output folder must be absolute")
@@ -312,7 +320,11 @@ def preflight(payload):
 
 def check_render_codec(payload):
     requested_codec = payload.get("outputCodec") or (payload.get("options") or {}).get("outputCodec")
+    if renderer_name() == "ffmpeg":
+        get_renderer().check_codec(requested_codec or "av1")
+        return
     if requested_codec:
+        from resolve_adapter import select_render_profile
         resolve = connect(require_validation=False, allow_launch=True)
         manager = resolve.GetProjectManager()
         current = manager.GetCurrentProject()
@@ -358,82 +370,6 @@ def job_snapshot(state, after=0):
         return result
 
 
-def run_resolve_worker(clips, audio_path, output_path, width, height, fps, options, project_folder,
-                       cancelled, progress, temp, require_validation=True, worker_script=None, media_dir=None):
-    """Keep HTTP polling alive while Resolve makes long native scripting calls."""
-    spec_path = Path(temp) / "resolve-worker.json"
-    cancel_path = Path(temp) / "resolve-worker.cancel"
-    spec_path.write_text(json.dumps({"clips": [asdict(clip) for clip in clips], "audioPath": audio_path,
-                                     "outputPath": output_path, "width": width, "height": height, "fps": fps,
-                                     "options": options, "projectFolder": project_folder,
-                                     "mediaDir": str(media_dir) if media_dir else None,
-                                     "cancelPath": str(cancel_path), "requireValidation": require_validation}),
-                         encoding="utf-8")
-    script = Path(worker_script or Path(__file__).with_name("render_worker.py"))
-    flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
-    process = subprocess.Popen([sys.executable, str(script), str(spec_path)], cwd=str(script.parent),
-                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-                               encoding="utf-8", errors="replace", bufsize=1, creationflags=flags)
-    lines = queue.Queue()
-    errors = deque(maxlen=40)
-
-    def read_output(stream, kind):
-        for line in stream:
-            lines.put((kind, line.rstrip()))
-        lines.put((kind, None))
-
-    readers = [threading.Thread(target=read_output, args=(process.stdout, "progress"), daemon=True),
-               threading.Thread(target=read_output, args=(process.stderr, "error"), daemon=True)]
-    for reader in readers:
-        reader.start()
-    finished_streams = set()
-    last_update = time.monotonic()
-    last_progress = 52.2
-    last_message = "Importing media into Resolve"
-    cancel_started = None
-    try:
-        while process.poll() is None or len(finished_streams) < 2 or not lines.empty():
-            if cancelled.is_set() and cancel_started is None:
-                cancel_path.touch()
-                cancel_started = time.monotonic()
-            if cancel_started is not None and process.poll() is None and time.monotonic() - cancel_started > 10:
-                process.kill()
-            try:
-                kind, line = lines.get(timeout=0.5)
-            except queue.Empty:
-                if process.poll() is None and time.monotonic() - last_update >= 30:
-                    progress(last_progress, f"Resolve worker active; last step: {last_message}")
-                    last_update = time.monotonic()
-                continue
-            if line is None:
-                finished_streams.add(kind)
-            elif kind == "error":
-                errors.append(line)
-            else:
-                try:
-                    event = json.loads(line)
-                    last_message = str(event["message"])
-                    last_progress = float(event["progress"])
-                    progress(last_progress, last_message)
-                    last_update = time.monotonic()
-                except (ValueError, KeyError, TypeError):
-                    errors.append(line)
-        code = process.wait()
-        if cancelled.is_set() or code == 2:
-            raise InterruptedError("Resolve render cancelled")
-        if code:
-            detail = next((line for line in reversed(errors) if line.strip()), "No worker error details were returned")
-            raise RuntimeError(f"Resolve worker exited with code {code}: " + detail[:3000])
-    finally:
-        if process.poll() is None:
-            process.kill()
-        process.wait()
-        for reader in readers:
-            reader.join(timeout=1)
-        process.stdout.close()
-        process.stderr.close()
-
-
 def do_job(job_id, payload):
     global RESOLVE_STATUS
     state = JOBS[job_id]
@@ -448,6 +384,7 @@ def do_job(job_id, payload):
 
     terminal = {}
     try:
+        renderer = get_renderer()
         with LOCK:
             retain_job_resources(job_id, payload)
         state.update(stage="queued")
@@ -498,8 +435,8 @@ def do_job(job_id, payload):
                         raise ValueError("Invalid comparison order number")
                     stem = f"PMVMAKER_ORDER{number}_{sanitize(payload.get('variantName') or stem.removeprefix('PMVMAKER_'))}_{int(payload.get('variantIndex', 1))}"
                 output_path, marker = reserve_output(payload["outputFolder"], stem, payload.get("projectFolder", ""),
-                                                     bool(options.get("saveProject")))
-                if options.get("saveProject"):
+                                                     renderer.supports_drp and bool(options.get("saveProject")))
+                if renderer.supports_drp and options.get("saveProject"):
                     # A .drp references its audio file by path. Keep the final
                     # mix with the project instead of leaving it in a temp dir.
                     media_candidate = Path(payload.get("projectFolder") or payload["outputFolder"]) / \
@@ -516,7 +453,7 @@ def do_job(job_id, payload):
                 if project_media_dir:
                     render_mix = str(project_media_dir / "final-mix.wav")
                     shutil.copy2(mix, render_mix)
-                if any(needs_reencode(clip.path) for clip in resolve_clips):
+                if renderer.name == "resolve" and any(needs_reencode(clip.path) for clip in resolve_clips):
                     if not options.get("reencodeIncompatibleContainers", True):
                         raise ValueError("Windows Media source selected while re-encoding is disabled")
                     media_dir = project_media_dir or Path(temp) / "resolve-media"
@@ -535,30 +472,33 @@ def do_job(job_id, payload):
                         effect_counts[key] = effect_counts.get(key, 0) + 1
                 log_job_event(state, "Effect plan: " + ", ".join(f"{key}={count}" for key, count in effect_counts.items()))
             state.update(stage="waiting-render")
-            update(52, "Effects ready; waiting for Resolve render slot")
+            update(52, f"Effects ready; waiting for {renderer.name} render slot")
             with pipeline_slot(RENDER_LOCK, cancelled):
                 state.update(stage="rendering")
-                update(52, "Checking Resolve and render codec")
+                update(52, f"Checking {renderer.name} and render codec")
                 status = health(allow_launch=True)
                 RESOLVE_STATUS = dict(status)
                 if not status["ok"]:
                     raise RuntimeError(status["error"])
                 skip_checks = bool(payload.get("skipSetupChecks"))
                 if not skip_checks and not status.get("validated"):
-                    raise RuntimeError("Run the Resolve compatibility check for this companion and Resolve version first")
+                    raise RuntimeError(f"Run the compatibility check for this companion and {renderer.name} version first")
                 check_render_codec(payload)
-                update(52, f"Importing {len(used_video_ids)} used videos and {len(overlays)} transitions into Resolve")
+                update(52, f"Preparing {len(used_video_ids)} used videos and {len(transitions)} transitions")
                 render_options = dict(options, creativePrepared=bool(plans), creativeManaged=True, transitionsManaged=True)
-                run_resolve_worker(resolve_clips, render_mix, output_path, width, height, fps, render_options,
-                                   payload.get("projectFolder", ""), cancelled, update, temp,
-                                   require_validation=not skip_checks,
-                                   media_dir=project_media_dir or Path(temp) / "resolve-media")
+                renderer_receipt = renderer.render(RenderRequest(
+                    resolve_clips, render_mix, output_path, width, height, fps, render_options,
+                    Path(temp), cancelled, update, project_folder=payload.get("projectFolder", ""),
+                    require_validation=not skip_checks, media_dir=project_media_dir or Path(temp) / "resolve-media",
+                    duration=beats[-1], transitions=transitions, log=lambda message: log_job_event(state, message),
+                ))
             receipt = {"schema": 2, "orderNumber": payload.get("orderNumber"),
                        "variantIndex": payload.get("variantIndex", 1), "name": payload.get("variantName"),
                        "options": options, "tempo": getattr(beats, "tempo", 0), "beatConfidence": getattr(beats, "confidence", 0),
                        "sections": getattr(beats, "sections", ()), "clips": [asdict(clip) for clip in clips], "effects": plans,
                        "transitions": transitions, "effectCounts": effect_counts,
-                       "outputPath": output_path, "resolveVersion": status.get("version")}
+                       "outputPath": output_path, "resolveVersion": status.get("version") if renderer.supports_drp else None,
+                       **renderer_receipt}
             Path(output_path).with_suffix(".settings.json").write_text(json.dumps(receipt, indent=2), encoding="utf-8")
             log_job_event(state, f"Render complete: {len(clips)} timeline clips from "
                                 f"{len(used_video_ids)} source videos; output {output_path}")
