@@ -6,7 +6,7 @@ import re
 from dataclasses import dataclass
 from pathlib import Path
 
-from engine import Clip, layout_modes, option_range, probe, run
+from engine import Clip, filter_complex_file, layout_modes, option_range, probe, run
 
 from .ffmpeg import (GRAPH_THREADS, INTERMEDIATE, VideoSource, frame_at, frame_bounds,
                      normalize_filters, render_command, seconds)
@@ -299,7 +299,7 @@ class ChunkGraph:
         chunk = work / f"chunk-{index:05d}.nut"
         inputs = [arg for path in self.inputs for arg in ("-threads", "1", "-i", str(path))]
         render_command(["ffmpeg", "-y", "-nostdin", "-v", "error", *GRAPH_THREADS, *inputs,
-                        "-filter_complex_script", str(script), "-map", label, "-frames:v", str(frames),
+                        *filter_complex_file(script), "-map", label, "-frames:v", str(frames),
                         "-r", str(self.request.fps),
                         *INTERMEDIATE, str(chunk)], self.request)
         return chunk

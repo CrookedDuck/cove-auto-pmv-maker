@@ -15,6 +15,7 @@ import time
 import wave
 from contextvars import ContextVar
 from dataclasses import dataclass
+from functools import cache
 from pathlib import Path
 
 
@@ -61,6 +62,21 @@ def run(args, *, cancel=None, timeout=None, log=True, **kwargs):
 def probe(path, *, cancel=None):
     out, _ = run(["ffprobe", "-v", "error", "-show_streams", "-show_format", "-of", "json", str(path)], cancel=cancel)
     return json.loads(out)
+
+
+@cache
+def _filter_complex_file_option():
+    stdout, stderr = run(["ffmpeg", "-hide_banner", "-h", "full"], timeout=10)
+    help_text = stdout + stderr
+    # Older builds only support the dedicated script option. Newer builds
+    # accept the generic file syntax, including builds that removed the alias.
+    if b"-filter_complex_script" in help_text and b"-/filter_complex" not in help_text:
+        return "-filter_complex_script"
+    return "-/filter_complex"
+
+
+def filter_complex_file(path):
+    return [_filter_complex_file_option(), str(path)]
 
 
 def audio_duration(path):
@@ -395,7 +411,7 @@ def mix_audio(song, clips, options, temp, duration, trim_start=0, cancel=None):
             stem_filters.append(f"{labels}amix=inputs={len(batch)}:normalize=0,atrim=duration={span}[out]")
             stem_graph = Path(temp) / f"stem-filter-{batch_index//80}.txt"
             stem_graph.write_text(";".join(stem_filters), encoding="utf-8")
-            run(["ffmpeg", "-y", "-v", "error", *stem_inputs, "-filter_complex_script", str(stem_graph),
+            run(["ffmpeg", "-y", "-v", "error", *stem_inputs, *filter_complex_file(stem_graph),
                  "-map", "[out]", "-ac", "2", "-ar", "48000", "-c:a", "pcm_s16le", stem], cancel=cancel)
             stems.append((stem, begin))
         for index, (stem, begin) in enumerate(stems, 1):
@@ -413,6 +429,6 @@ def mix_audio(song, clips, options, temp, duration, trim_start=0, cancel=None):
     filters.append(f"{labels}amix=inputs={count+1}:normalize=0,alimiter=limit=0.95:attack=5:release=50,atrim=duration={duration}[out]")
     graph = Path(temp) / "audio-filter.txt"
     graph.write_text(";".join(filters), encoding="utf-8")
-    run(["ffmpeg", "-y", "-v", "error", *inputs, "-filter_complex_script", str(graph), "-map", "[out]",
+    run(["ffmpeg", "-y", "-v", "error", *inputs, *filter_complex_file(graph), "-map", "[out]",
          "-ac", "2", "-ar", "48000", "-c:a", "pcm_s16le", output], cancel=cancel)
     return output
