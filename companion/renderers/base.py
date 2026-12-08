@@ -26,6 +26,7 @@ class RenderRequest:
     media_dir: Path | None = None
     duration: float | None = None
     transitions: list[dict] = field(default_factory=list)
+    playback_rates: dict[int, float] = field(default_factory=dict)
     log: Callable[[str], None] = print
 
 

@@ -24,7 +24,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory, gettempdir
 from urllib.parse import parse_qs, urlparse
 
-from engine import audio_duration, beat_grid, choose_format, edit_plan, layout_modes, mix_audio, output_stem, prepare_audio, reserve_output, sanitize
+from engine import COMMAND_LOG, audio_duration, beat_grid, choose_format, edit_plan, layout_modes, mix_audio, output_stem, prepare_audio, reserve_output, sanitize
 from creative_edit import FEATURES, enabled, direct, prepare_creative_clips
 from transition_edit import TRANSITIONS, prepare_transitions
 from media_compat import needs_reencode, prepare_resolve_clips
@@ -383,6 +383,7 @@ def do_job(job_id, payload):
         log_job_event(state, message)
 
     terminal = {}
+    command_log = COMMAND_LOG.set(lambda message: log_job_event(state, message))
     try:
         renderer = get_renderer()
         with LOCK:
@@ -458,8 +459,13 @@ def do_job(job_id, payload):
                         raise ValueError("Windows Media source selected while re-encoding is disabled")
                     media_dir = project_media_dir or Path(temp) / "resolve-media"
                     resolve_clips = prepare_resolve_clips(resolve_clips, media_dir, cancelled, update)
+                transition_kwargs = {"native_families": ("slideTransitions",)} if renderer.name == "ffmpeg" else {}
                 overlays, transitions = prepare_transitions(resolve_clips, beats, options,
-                    (project_media_dir or Path(temp)) / "transitions", width, height, fps, cancelled, update)
+                    (project_media_dir or Path(temp)) / "transitions", width, height, fps, cancelled, update,
+                    **transition_kwargs)
+                if renderer.name == "ffmpeg" and "dissolve" in (options.get("transitionFamilies") or []):
+                    from renderers.timeline import dissolve_transitions
+                    transitions.extend(dissolve_transitions(resolve_clips, options, fps, transitions))
                 resolve_clips = [*resolve_clips, *overlays]
                 effect_counts = {}
                 for plan in plans:
@@ -526,6 +532,7 @@ def do_job(job_id, payload):
         except OSError as exc:
             log_job_event(state, "Temporary media cleanup will need attention: " + str(exc), "warning")
         finally:
+            COMMAND_LOG.reset(command_log)
             state.update(**terminal, stage=terminal["state"])
 
 

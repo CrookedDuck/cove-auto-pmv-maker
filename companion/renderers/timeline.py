@@ -4,7 +4,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from pathlib import Path
 
-from engine import layout_modes, probe
+from engine import layout_modes, option_range, probe
 
 from .ffmpeg import (GRAPH_THREADS, INTERMEDIATE, VideoSource, frame_at, frame_bounds,
                      normalize_filters, render_command, seconds)
@@ -68,7 +68,7 @@ def normalize_clip(clip, index, request, root, source, mode):
         "cool": "colorbalance=rs=-.025:bs=.025:rm=-.025:bm=.025:rh=-.025:bh=.025",
     }.get(color)
     # Retiming is already baked by prepare_creative_clips in the order pipeline.
-    speed = getattr(clip, "speed", 1.0)
+    speed = float(request.playback_rates.get(index, 1.0))
     if speed <= 0:
         raise ValueError("Clip speed must be positive")
     span = clip.duration * speed
@@ -90,15 +90,65 @@ def normalize_clip(clip, index, request, root, source, mode):
     return Segment(clip, target, start, end, role, x, y, width, height)
 
 
+def dissolve_transitions(clips, options, fps, existing=()):
+    """Fill unused cut windows with short, centered dissolves."""
+    occupied = [(p["startFrame"], p["startFrame"] + p["frames"])
+                for p in existing if not p.get("skipped")]
+    main = [c for c in clips if not c.transition_overlay and not c.underlay]
+    ending, starting = {}, {}
+    for clip in main:
+        start, end = frame_bounds(clip, fps)
+        starting.setdefault(start, []).append(clip)
+        ending.setdefault(end, []).append(clip)
+    result = []
+    for cut in sorted(starting.keys() & ending.keys()):
+        adjacent = starting[cut] + ending[cut]
+        if any(c.expansion_from is not None for c in adjacent):
+            continue
+        intensity = option_range(options, "transitionIntensity", (cut / fps * .381966) % 1, .25)
+        count = round(min(.5 * intensity, min(c.duration for c in adjacent) / 2) * fps)
+        if count < 2:
+            continue
+        start = cut - count // 2
+        if start < 0 or any(start < end and start + count > begin for begin, end in occupied):
+            continue
+        occupied.append((start, start + count))
+        result.append({"family": "dissolve", "cut": cut / fps, "startFrame": start,
+                       "frames": count, "native": True})
+    return result
+
+
 def timeline_pieces(segments, frames, transitions=()):
-    """Yield half-open intervals. Transitions occupy existing frame positions."""
+    """Keep each transition intact, including when a chunk ends nearby."""
     edges = {0, frames}
     for segment in segments:
         edges.update((max(0, min(frames, segment.start)), max(0, min(frames, segment.end))))
-    for trans in transitions:
-        edges.update((trans["startFrame"], trans["startFrame"] + trans["frames"]))
-    edges = sorted(edges)
-    return list(zip(edges, edges[1:]))
+    native = {}
+    for trans in sorted(transitions, key=lambda row: row["startFrame"]):
+        if not trans.get("native") or trans.get("skipped"):
+            continue
+        start = trans["startFrame"]
+        end = start + trans["frames"]
+        if start < 0 or end > frames or end - start < 2:
+            continue
+        if native and start < max(row[0] for row in native.values()):
+            raise ValueError("Overlapping native transition windows")
+        native[start] = end, trans
+        edges.update((start, end))
+    ordered = sorted(edges)
+    pieces = []
+    index = 0
+    while index < len(ordered) - 1:
+        start = ordered[index]
+        if start in native:
+            end, trans = native[start]
+            pieces.append((start, end, trans))
+            while ordered[index] < end:
+                index += 1
+        else:
+            pieces.append((start, ordered[index + 1], None))
+            index += 1
+    return pieces
 
 
 class ChunkGraph:
@@ -146,6 +196,22 @@ class ChunkGraph:
             canvas = self.node(f"{canvas}{image}overlay=x={layer.x}:y={layer.y}:shortest=1")
         return canvas
 
+    def piece(self, segments, start, end, transition):
+        if transition is None:
+            return self.scene(segments, start, start, end)
+        fps = self.request.fps
+        cut = frame_at(transition["cut"], fps)
+        outgoing = self.scene(segments, cut - 1, start, end)
+        incoming = self.scene(segments, cut, start, end)
+        family = transition["family"]
+        effect = {"dissolve": "fade", "slideTransitions":
+                  "slideup" if transition.get("direction", 1) > 0 else "slidedown"}[family]
+        duration = seconds(end - start - 1, fps)
+        a = self.node(f"{outgoing}format=yuv444p,fps={fps}")
+        b = self.node(f"{incoming}format=yuv444p,fps={fps}")
+        return self.node(f"{a}{b}xfade=transition={effect}:duration={duration}:offset=0,"
+                         f"trim=end_frame={end-start},format=yuv420p,settb=1/{fps},setpts=N")
+
     def write(self, work, index, frames):
         names = "".join(self.outputs)
         label = self.node(f"{names}concat=n={len(self.outputs)}:v=1:a=0,settb=1/{self.request.fps},setpts=N")
@@ -172,12 +238,15 @@ def render_chunks(request, work, frames):
             segments.append(segment)
         request.progress(54 + 14 * (index + 1) / len(request.clips),
                          f"Normalized clip {index + 1}/{len(request.clips)}")
-    pieces = timeline_pieces(segments, frames)
+    transitions = request.transitions
+    if not request.options.get("transitionsManaged") and "dissolve" in (request.options.get("transitionFamilies") or []):
+        transitions = [*transitions, *dissolve_transitions(request.clips, request.options, request.fps, transitions)]
+    pieces = timeline_pieces(segments, frames, transitions)
     chunks = []
     for offset in range(0, len(pieces), CHUNK_PIECES):
         group = pieces[offset:offset + CHUNK_PIECES]
         graph = ChunkGraph(request)
-        graph.outputs = [graph.scene(segments, start, start, end) for start, end in group]
+        graph.outputs = [graph.piece(segments, start, end, transition) for start, end, transition in group]
         count = group[-1][1] - group[0][0]
         chunks.append((graph.write(work, len(chunks), count), count))
         request.progress(68 + 10 * min(len(pieces), offset + len(group)) / len(pieces),
