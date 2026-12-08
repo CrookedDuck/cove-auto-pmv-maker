@@ -8,7 +8,7 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).parents[1] / "companion"))
 from engine import Clip, probe, run
 from music_analysis import BeatGrid
-from creative_edit import FEATURES, direct, image_effect, prepare_creative_clips, time_knots
+from creative_edit import FEATURES, _audio_filter, direct, image_effect, prepare_creative_clips, time_knots
 
 
 class CreativeTests(unittest.TestCase):
@@ -43,6 +43,14 @@ class CreativeTests(unittest.TestCase):
             self.assertEqual(frame.shape, result.shape)
             self.assertEqual(np.uint8, result.dtype)
             self.assertGreater(np.abs(result.astype(float) - frame).sum(), 100)
+
+    def test_audio_retime_accepts_submillisecond_trim_offsets(self):
+        offset = 8.6322659145599e-05
+        graph = _audio_filter([(0, 0), (offset, offset), (.25, .25)])
+        audio, _ = run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "sine=d=0.25",
+                        "-f", "lavfi", "-i", "sine=d=0.25", "-filter_complex", graph, "-map", "[audio]",
+                        "-f", "s16le", "pipe:1"])
+        self.assertEqual(12000 * 2 * 2, len(audio))  # 48 kHz, stereo, 16-bit samples
 
     def test_real_effect_video_with_retimed_audio(self):
         with tempfile.TemporaryDirectory() as folder:
