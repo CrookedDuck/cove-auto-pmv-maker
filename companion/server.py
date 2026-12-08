@@ -446,7 +446,10 @@ def do_job(job_id, payload):
                     project_media_dir = media_candidate
                 resolve_clips = clips
                 if plans:
-                    resolve_clips = prepare_creative_clips(clips, plans, options,
+                    prepare_effects = prepare_creative_clips
+                    if renderer.name == "ffmpeg":
+                        from renderers.effects import prepare_effects
+                    resolve_clips = prepare_effects(clips, plans, options,
                         (project_media_dir or Path(temp)) / "effects", fps, cancelled, update)
                 update(50, f"Mixing backing song and source accents from {len(clips)} clips")
                 mix = mix_audio(song, resolve_clips, options, temp, beats[-1], trim_start, cancelled)
