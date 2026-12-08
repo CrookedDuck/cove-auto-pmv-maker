@@ -398,7 +398,7 @@ function OptionForm({ options, setOptions, portraitFaceControls = null, health =
     <Control label="Length" help="Use a short comparison preview before rendering the full song.">{id => <select id={id} value={options.previewSeconds || ""} onChange={e => set("previewSeconds", e.target.value ? 25 : null)}><option value="">Full song</option><option value="25">25-second comparison preview</option></select>}</Control>
     <details className="pmv-advanced"><summary>Automatic effects · {effectSections.filter(([key]) => options[key] !== false).length} enabled</summary>
       <p>Timing, strength, and combinations are automatic. Uncheck any section to leave it out.</p>
-      <div className="pmv-checkbox-grid">{effectSections.map(([key, label, help]) => <Control key={key} label={label} help={help} className="pmv-toggle">{id => <input id={id} type="checkbox" checked={options[key] !== false} onChange={e => set(key, e.target.checked)} />}</Control>)}</div>
+      <div className="pmv-checkbox-grid">{effectSections.map(([key, label, help]) => <Control key={key} label={label} help={health?.renderer === "ffmpeg" && key === "slideTransitions" ? "The outgoing and incoming shots slide vertically across the cut." : help} className="pmv-toggle">{id => <input id={id} type="checkbox" checked={options[key] !== false} onChange={e => set(key, e.target.checked)} />}</Control>)}</div>
     </details>
     <details className="pmv-advanced"><summary>Advanced edit controls</summary><div className="pmv-grid">
       <Control label="Render codec" help={optionHelp.outputCodec}>{id => <select id={id} value={options.outputCodec || "av1"} onChange={e => set("outputCodec", e.target.value)}>{[["h264", "H.264"], ["h265", "H.265"], ["av1", "AV1"]].map(([codec, name]) =>

@@ -1,13 +1,13 @@
-"""Real media/Resolve fixture for all creative effect families and pane layouts."""
+"""Real media fixtures for creative effects and pane layouts."""
 from pathlib import Path
 import threading
-from dataclasses import replace
 
 from creative_edit import direct, prepare_creative_clips, time_knots
 from engine import Clip, probe, run
 from transition_edit import prepare_transitions
 from music_analysis import BeatGrid
-from resolve_adapter import render
+from renderers.base import renderer_name
+from smoke import render_fixture
 
 
 def check_creative(root, progress=None):
@@ -41,12 +41,17 @@ def check_creative(root, progress=None):
             plan["bloom"] = True
             plan["look"] = ("anamorphicFlares", "lightRays", "outlineEcho", "swirlyBokeh", None, None)[i % 6]
             plan["knots"] = time_knots(2, plan["hits"], plan["cue"], options, plan["dominant"])
-        prepared = prepare_creative_clips(clips, plans, options, root / role, 30, cancel, progress or (lambda *_: None))
+        prepare = prepare_creative_clips
+        ffmpeg = renderer_name() == "ffmpeg"
+        if ffmpeg:
+            from renderers.effects import prepare_effects as prepare
+        prepared = prepare(clips, plans, options, root / role, 30, cancel, progress or (lambda *_: None))
         overlays, transitions = prepare_transitions(prepared, beats, dict(options, layoutModes=[role]),
-            root / role / "transitions", 640, 360, 30, cancel, progress or (lambda *_: None))
+            root / role / "transitions", 640, 360, 30, cancel, progress or (lambda *_: None),
+            native_families=("slideTransitions",) if ffmpeg else ())
         output = root / f"creative-{role}.mp4"
-        render([*prepared, *overlays], str(song), str(output), 640, 360, 30, dict(options, layoutModes=[role]), "", cancel,
-               progress or (lambda *_: None), require_validation=False)
+        render_fixture([*prepared, *overlays], str(song), output, 640, 360, 30, dict(options, layoutModes=[role]), cancel,
+                       progress or (lambda *_: None), transitions)
         info = probe(output)
         expected = 12 if role == "full-screen" else 4
         if abs(float(info["format"]["duration"]) - expected) > .15:
@@ -57,7 +62,7 @@ def check_creative(root, progress=None):
         cells = [frame] if role == "full-screen" else [frame[:, i*640//3:(i+1)*640//3] for i in range(3)] if role == "three-pane" else [frame[y:y+180, x:x+320] for y in (0,180) for x in (0,320)]
         if any(float(cell.mean()) < 10 or float(cell.std()) < 10 for cell in cells):
             raise RuntimeError(f"Creative {role} rendered an empty pane")
-        # Verify the actual Resolve render contains the overlay pixels at the cut.
+        # Verify the actual final render contains the overlay pixels at the cut.
         # A generated transition file existing on disk alone is not sufficient.
         for overlay in overlays:
             at = overlay.record_start + overlay.duration / 2
@@ -68,12 +73,21 @@ def check_creative(root, progress=None):
             difference = float(np.abs(np.frombuffer(final, np.uint8).astype(float)
                                      - np.frombuffer(expected_frame, np.uint8)).mean())
             if difference > 22:
-                raise RuntimeError(f"Resolve {role} transition did not survive the render (pixel difference {difference:.1f})")
+                raise RuntimeError(f"{role} transition did not survive the render (pixel difference {difference:.1f})")
         results.append({"name": f"creative-{role}", "output": str(output), "duration": expected,
-                        "transitions": len(overlays), "transitionFamilies": [t["family"] for t in transitions]})
+                        "transitions": sum(not t.get("skipped") for t in transitions), "transitionFamilies": [t["family"] for t in transitions]})
     return results
 
 
 if __name__ == "__main__":
-    import sys, json
-    print(json.dumps(check_creative(sys.argv[1], lambda p, m: print(f"{p:.1f}% {m}", flush=True)), indent=2))
+    import argparse
+    import json
+    from tempfile import TemporaryDirectory
+
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("work_dir", type=Path, nargs="?")
+    args = parser.parse_args()
+    with TemporaryDirectory(prefix="pmv-creative-") as temp:
+        reports = check_creative(args.work_dir or temp, lambda p, m: print(f"{p:.1f}% {m}", flush=True))
+        print(json.dumps(reports, indent=2))
+        print(f"Passed {len(reports)} creative render fixtures")

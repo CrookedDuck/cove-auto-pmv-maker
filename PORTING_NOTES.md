@@ -39,24 +39,24 @@ Jobs and preflight accept identity or gzip bodies with 4,000,000 encoded and 32,
 - Resolve appends the prebuilt mix on a single audio track, saves the project, selects a single-clip all-frames render with target path, dimensions, fps, and AAC at 48 kHz where applicable, and starts/polls/stops/deletes the render job. It uses native MP4 H.264, H.265, or hardware AV1, with DNxHR HQX and FFmpeg NVIDIA AV1 as the fallback when native AV1 is rejected. It verifies the produced codec, optionally exports `.drp`, then closes and deletes the temporary project.
 - `creative_edit.py` and `creative_pixels.py` already implement the camera, glow, flare, echo, PP-HumanSeg bokeh, and other pixel effects, including speed ramps, freeze accents, and optical-flow slow motion. They encode selected ranges through FFmpeg and update face-track times and optional source audio with the same retime knots. `advanced_edit.py` and `layout_edit.py` plan source placement and face centers. `transition_edit.py` already composes scenes and pre-renders slide, zoom, shake, blur, and optical-flow morphs. Its centered frame windows replace the corresponding timeline frames and preserve duration. Morphs skip incompatible shots or fall back to blur when enabled. `engine.probe` already wraps ffprobe. `media_compat.py` uses that probe for Resolve-specific WMV/ASF conversion and container repair.
 
-### Transition mapping to confirm
+### FFmpeg transition mapping
 
-| Existing family | Proposed FFmpeg treatment | Visual difference if substituted |
+| Family | Implementation | Visual difference |
 | --- | --- | --- |
-| `cut` | Concatenation | None expected. |
-| `dissolve` | `xfade=transition=fade` | Continuous blend in place of Resolve's stepped opacity. |
+| `cut` | Concatenation | No intentional difference. |
+| `dissolve` | `xfade=transition=fade` | Continuous centered blend in place of Resolve's legacy stepped opacity. |
 | `slideTransitions` | `slideup` / `slidedown` | Standard xfade omits the eased motion-blur shutter. |
-| `zoomTransitions` | Keep current pre-render, or use `zoomin` if xfade is mandatory | Standard zoom differs from the kick envelope and shutter blur. |
-| `shakeTransitions` | Keep current pre-render, or use `fade` if xfade is mandatory | A fade omits the shake, flash, and rotational motion. |
-| `blurTransitions` | Keep current pre-render, or use `hblur` if xfade is mandatory | Standard blur has a different directional envelope. |
-| `smoothMorph` | Keep the current morphology gate and optical-flow pre-render | A standard dissolve cannot reproduce the warp. |
+| `zoomTransitions`, `shakeTransitions`, `blurTransitions` | Existing OpenCV pre-render | Same effect code, then encoded as part of the FFmpeg timeline. |
+| `smoothMorph` | Existing optical-flow pre-render | Retains the shot-compatibility check and configured blur fallback. |
+
+Native transition windows replace a fixed span of timeline frames. They hold the nearest selected edge frame when the window needs more footage. Chunks break between complete windows, keeping later beat positions fixed.
 
 ## Windows and Linux seams
 
 - The three CMD entry points invoke `Start-Companion.ps1` through PowerShell. It selects `py -3` or `python`, checks FFmpeg/ffprobe on PATH, reads or creates a persistent token next to the scripts, and supports a Windows validation flow and Docker mode listening on all interfaces. Folder selection invokes STA PowerShell with a WinForms dialog and `CREATE_NO_WINDOW`. The worker guards that flag with `os.name`. The companion watches its managed Windows parent through `ctypes.windll.kernel32`. Other Python child-process calls use argument arrays.
 - Resolve discovery uses `RESOLVE_SCRIPT_API` with a Windows ProgramData default, and `RESOLVE_EXECUTABLE`, `tasklist.exe`, and Program Files defaults for launching. It adds the scripting modules directory to `sys.path` on import. The validation marker also assumes a writable companion installation. Uploads and references use `gettempdir()` and seven-day expiry. Render and fixture temporary directories already use portable APIs.
 - `LocalCompanion.cs` owns bundled lifecycle in interactive native Windows only. It extracts the ZIP, finds `py.exe`/Python, starts hidden processes, owns the token/port, and stops its child process tree. Linux can use the existing external URL/token configuration. `SourceResolver.cs` uses local filesystem checks and native `Path.Combine`, with Windows-compatible output name sanitization. Actual prefix mapping lives in `PmvMakerExtension.ToHost/ToCove`. It already picks POSIX separators for POSIX destinations, but matches paths case-insensitively and treats backslashes as separators even for POSIX prefixes. Preserve longest-prefix and component-boundary behavior and Windows drive/UNC handling, with case-sensitive POSIX paths and a round-trip test. Remote companions require explicit mappings.
-- The common Python stack currently lists yt-dlp, OpenCV headless, and PySceneDetect, with NumPy pulled in by OpenCV and imported directly by the app. Beat analysis already uses FFmpeg and NumPy. Resolve's scripting API ships with Studio.
+- The common Python stack currently lists yt-dlp, OpenCV headless, and PySceneDetect, with NumPy pulled in by OpenCV and imported directly by the app. Beat analysis already uses FFmpeg and NumPy. Resolve's scripting API ships with Studio. The port installs PySceneDetect's headless distribution to avoid installing a second OpenCV variant.
 
 ## Existing verification
 
@@ -66,11 +66,12 @@ Jobs and preflight accept identity or gzip bodies with 4,000,000 encoded and 32,
 | `test_creative_edit`, `test_expressive_effects`, `test_media_pipeline` | OpenCV effects and optical flow, retime bounds, transitions, synthetic FFmpeg video/audio and all three audio modes. No live Resolve. |
 | `test_companion_api`, `test_order_pipeline`, `test_resolve_adapter`, `test_media_compat` | Auth, uploads, polling, cancellation, concurrent stages, project-media cleanup, remux/range conversion and adapter behavior. Resolve calls are mocked or use a stub worker, so these checks can stay active on Linux with explicit backend selection. |
 | `PathChecks`, `EndpointChecks`, `LocalCompanionChecks` | Mapping, naming, source eligibility, endpoints, order progress/import, and managed process lifecycle. Local lifecycle already skips outside interactive Windows. Build requires .NET 10 and a sibling `cove` checkout with Cove.Core, Cove.Sdk, Cove.Plugins, and Cove.Data. |
-| `companion/smoke.py` and `companion/creative_smoke.py` | Live Resolve compatibility check. 18 style/layout/audio variants, 1 mirror fixture, 3 grid/expansion fixtures, and 3 creative layout fixtures. Video format, pixels, audio and duration are checked. The base smoke fixtures expect H.264 but omit `outputCodec` while the adapter defaults to AV1. The creative CLI currently requires a scratch-directory argument. |
+| `companion/smoke.py` and `companion/creative_smoke.py` | Live Resolve compatibility check. 18 style/layout/audio variants, 1 mirror fixture, 3 grid/expansion fixtures, and 3 creative layout fixtures. Video format, pixels, audio and duration are checked. Before the port the base smoke fixtures expected H.264 but omitted `outputCodec`, and the creative CLI required a scratch-directory argument. Both are now handled explicitly. |
 | `scripts/validate_advanced.py`, `validate_codecs.py`, `validate_mirror.py`, `validate_new_layouts.py` | All use live Resolve today. They check advanced cadence/mirrored pairing, three MP4 codecs and AAC, visible mirror geometry, and grid/portrait expansion. |
 
-## Questions before implementation
+## Port decisions and visual differences
 
-1. **Audio behavior.** Should FFmpeg preserve the existing `muted`, `mixed`, and `all` settings in a single output audio stream, or should FFmpeg always use song-only audio? Preserving the mix keeps Cove's existing controls and all 18 audio/layout/style fixture combinations meaningful.
-2. **Transition behavior.** Should FFmpeg retain the existing OpenCV zoom, shake, and blur pre-renders where xfade cannot match them? That preserves the current look while using xfade for standard fades and slides. Morph already calls for reuse explicitly.
-3. **Cove build dependency.** Which sibling Cove repo and revision should be used for the .NET builds and checks? The checkout contains the extension only, and the project references point outside it.
+- Preserve all three source-audio modes in one 48 kHz AAC track. Add a short final fade and trim to the video. Software AV1 is the Linux default, with NVENC/VAAPI selected only when enabled and usable.
+- FFmpeg uses an 8-bit square-pixel CFR pipeline. Crop boundaries are snapped to even pixels for 4:2:0 and tracked crops change at the midpoint between detections. Grid zoom and portrait reveal approximate Fusion expansion, with eased FFmpeg expressions and the existing pane underlay. The legacy direct-fixture flash/glitch use brightness/chroma shifts, and FFmpeg RGB grading can differ slightly from Resolve CDL color.
+- Windows keeps .drp export. FFmpeg can save a Shotcut project using the exact cut boundaries in the receipt. An MP4-only export estimates those boundaries by scene detection. The MLT references the rendered MP4 and its final audio mix. The CLI can also export the video cut list as CMX3600 EDL.
+- The extension and check projects build against the sibling `yourcove/cove` checkout on `main`, tested at `75a91276a2802f36318f208229dcf1f6e5ffb82d`.

@@ -100,5 +100,3 @@ def run_resolve_worker(clips, audio_path, output_path, width, height, fps, optio
             reader.join(timeout=1)
         process.stdout.close()
         process.stderr.close()
-
-

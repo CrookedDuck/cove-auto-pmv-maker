@@ -21,7 +21,9 @@ Copy-Item (Join-Path $source 'dist/*') (Join-Path $artifact 'dist') -Force
 Copy-Item (Join-Path $repo 'companion/*.py') $companion -Force
 Copy-Item (Join-Path $repo 'companion/requirements.txt') $companion -Force
 Copy-Item (Join-Path $repo 'companion/requirements-resolve.txt') $companion -Force
-Copy-Item (Join-Path $repo 'companion/renderers') $companion -Recurse -Force
+$renderers = Join-Path $companion 'renderers'
+New-Item -ItemType Directory -Force $renderers | Out-Null
+Copy-Item (Join-Path $repo 'companion/renderers/*.py') $renderers -Force
 Copy-Item (Join-Path $repo 'companion/human_segmentation_pphumanseg_2023mar.onnx') $companion -Force
 Copy-Item (Join-Path $repo 'companion/human_segmentation_pphumanseg_LICENSE.txt') $companion -Force
 Copy-Item (Join-Path $repo 'companion/face_detection_yunet_2023mar.onnx') $companion -Force
