@@ -33,7 +33,7 @@ def analyze_shot(clip, cancel=None):
     """Motion/quality cues from a small sample, never outside the chosen range."""
     import cv2
     import numpy as np
-    raw, _ = run(["ffmpeg", "-v", "error", "-ss", str(clip.source_start), "-t", str(clip.duration),
+    raw, _ = run(["ffmpeg", "-v", "error", "-ss", f"{clip.source_start:.9f}", "-t", f"{clip.duration:.9f}",
                   "-i", clip.path, "-vf", "fps=6,scale=160:90", "-an", "-pix_fmt", "bgr24",
                   "-f", "rawvideo", "-"], cancel=cancel, timeout=40)
     frames = np.frombuffer(raw[:len(raw) // 43200 * 43200], np.uint8).reshape(-1, 90, 160, 3)
@@ -225,12 +225,13 @@ def image_effect(frame, at, duration, plan, center=.5, previous=None):
 def _audio_filter(knots):
     """Apply the identical piecewise time map to source sound, including holds."""
     filters, labels = [], []
+    # FFmpeg duration options require decimal seconds even for very short intervals.
     for i, ((t0, s0), (t1, s1)) in enumerate(zip(knots, knots[1:])):
         duration = t1 - t0
         label = f"a{i}"
         labels.append(f"[{label}]")
         if s1 - s0 < 1e-5:
-            filters.append(f"anullsrc=r=48000:cl=stereo,atrim=duration={duration}[{label}]")
+            filters.append(f"anullsrc=r=48000:cl=stereo,atrim=duration={duration:.9f}[{label}]")
         else:
             rate = (s1 - s0) / duration
             tempos = []
@@ -247,8 +248,11 @@ def _audio_filter(knots):
             context_start = max(0, s0 - .18)
             context_end = min(knots[-1][1], s1 + .18)
             skip = (s0 - context_start) / ((s1 - s0) / duration)
-            filters.append(f"[1:a]atrim=start={context_start}:end={context_end},asetpts=PTS-STARTPTS,apad=pad_dur=0.25,"
-                           + ",".join(tempos) + f",aresample=48000,aformat=channel_layouts=stereo,atrim=start={skip},asetpts=PTS-STARTPTS,apad,atrim=duration={duration}[{label}]")
+            filters.append(f"[1:a]atrim=start={context_start:.9f}:end={context_end:.9f},"
+                           "asetpts=PTS-STARTPTS,apad=pad_dur=0.25,"
+                           + ",".join(tempos)
+                           + f",aresample=48000,aformat=channel_layouts=stereo,atrim=start={skip:.9f},"
+                           f"asetpts=PTS-STARTPTS,apad,atrim=duration={duration:.9f}[{label}]")
     return ";".join(filters + ["".join(labels) + f"concat=n={len(labels)}:v=0:a=1[audio]"])
 
 
@@ -350,10 +354,10 @@ def prepare_creative_clips(clips, plans, options, folder, fps, cancel, progress,
         if any(stream["codec_type"] == "audio" for stream in info["streams"]) and options.get("sourceAudio", "mixed") != "muted":
             audio_graph = folder / f"shot-{index:05d}-audio.txt"
             audio_graph.write_text(_audio_filter(plan["knots"]), encoding="utf-8")
-            run(["ffmpeg", "-y", "-v", "error", "-i", str(silent), "-ss", str(original.source_start),
-                 "-t", str(original.duration), "-i", original.path, *filter_complex_file(audio_graph),
+            run(["ffmpeg", "-y", "-v", "error", "-i", str(silent), "-ss", f"{original.source_start:.9f}",
+                 "-t", f"{original.duration:.9f}", "-i", original.path, *filter_complex_file(audio_graph),
                  "-map", "0:v", "-map", "[audio]", "-c:v", "copy", "-c:a", "aac", "-b:a", "192k",
-                 "-t", str(count / fps), str(target)], cancel=cancel, timeout=180)
+                 "-t", f"{count / fps:.9f}", str(target)], cancel=cancel, timeout=180)
             silent.unlink()
             audio_graph.unlink(missing_ok=True)
         else:
