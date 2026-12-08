@@ -1,10 +1,12 @@
 """Normalize clips and assemble bounded, frame-exact timeline chunks."""
 from __future__ import annotations
 
+import math
+import re
 from dataclasses import dataclass
 from pathlib import Path
 
-from engine import layout_modes, option_range, probe
+from engine import Clip, layout_modes, option_range, probe, run
 
 from .ffmpeg import (GRAPH_THREADS, INTERMEDIATE, VideoSource, frame_at, frame_bounds,
                      normalize_filters, render_command, seconds)
@@ -15,7 +17,7 @@ CHUNK_PIECES = 24
 
 @dataclass
 class Segment:
-    clip: object
+    clip: Clip
     path: Path
     start: int
     end: int
@@ -50,7 +52,40 @@ def face_expression(track, fps, mirrored):
     return f"clip(iw*({expression})-ow/2,0,iw-ow)"
 
 
-def normalize_clip(clip, index, request, root, source, mode):
+def sample_luma(path, cancel):
+    try:
+        _, log = run(["ffmpeg", "-nostdin", "-hide_banner", *GRAPH_THREADS, "-i", path, "-t", "2",
+                      "-vf", "fps=1,scale=64:-2,signalstats,metadata=print:key=lavfi.signalstats.YAVG",
+                      "-an", "-f", "null", "-"], cancel=cancel, timeout=30)
+    except (RuntimeError, TimeoutError):
+        return 112
+    values = [float(item) for item in re.findall(rb"lavfi\.signalstats\.YAVG=([0-9.]+)", log)]
+    return sum(values) / len(values) if values else 112
+
+
+def clip_look(clip, options, luma):
+    if clip.transition_overlay:
+        return None
+    treatment = options.get("colorTreatment", "natural")
+    brightness = max(.82, min(1.18, 112 / max(30, luma))) if treatment == "matched" else 1
+    slopes = {"warm": (1.04, 1, .96), "cool": (.96, 1, 1.04)}.get(treatment, (1, 1, 1))
+    look = []
+    if treatment != "natural":
+        channels = ":".join(f"{channel}='clip(val*{slope * brightness:.5f},0,maxval)'"
+                            for channel, slope in zip("rgb", slopes))
+        look.append(f"lutrgb={channels}")
+    if not options.get("creativeManaged") and clip.accent:
+        phase = (clip.record_start * .381966 + clip.pane * .217) % 1
+        flash = option_range(options, "flashIntensity", phase, 0)
+        glitch = option_range(options, "glitchIntensity", phase, 0)
+        if flash > 0:
+            look.append(f"eq=brightness={flash * .18:.6f}:enable='lt(t,.12)'")
+        if glitch > 0:
+            look.append(f"chromashift=cbh={max(1, round(12 * glitch))}:crh={-max(1, round(12 * glitch))}:enable='lt(t,.12)'")
+    return ",".join(look) or None
+
+
+def normalize_clip(clip, index, request, root, source, mode, luma):
     start, end = frame_bounds(clip, request.fps)
     if end <= start:
         return None
@@ -62,25 +97,27 @@ def normalize_clip(clip, index, request, root, source, mode):
     if mirrored:
         crop_center = 1 - crop_center
     track = clip.face_track if role == "three-pane" else ()
-    color = request.options.get("colorTreatment", "natural")
-    grade = None if clip.transition_overlay else {
-        "warm": "colorbalance=rs=.025:bs=-.025:rm=.025:bm=-.025:rh=.025:bh=-.025",
-        "cool": "colorbalance=rs=-.025:bs=.025:rm=-.025:bm=.025:rh=-.025:bh=.025",
-    }.get(color)
+    grade = clip_look(clip, request.options, luma)
     # Retiming is already baked by prepare_creative_clips in the order pipeline.
     speed = float(request.playback_rates.get(index, 1.0))
-    if speed <= 0:
+    if not math.isfinite(speed) or speed <= 0:
         raise ValueError("Clip speed must be positive")
     span = clip.duration * speed
     seek = max(0.0, clip.source_start)
     # A legacy edit can request longer than the source. Keep its tail in place.
     if source.duration:
         seek = min(seek, max(0.0, source.duration - 1 / float(source.average_fps)))
+    zoom = 1.0
+    if not request.options.get("creativeManaged") and not clip.transition_overlay and not track:
+        style = request.options.get("style")
+        if style == "cinematic" or (style == "high-energy" and clip.accent):
+            phase = (clip.record_start * .381966 + clip.pane * .217) % 1
+            zoom += (.03 if style == "cinematic" else .1) * option_range(request.options, "motionIntensity", phase, .25)
     filters = normalize_filters(
         request.fps, width, height, end - start, crop_center, speed, mirrored,
         role == "three-pane" and request.options.get("selectionMode") == "face",
         face_expression(track, request.fps, mirrored), grade,
-        speed < 1 and request.options.get("superSlowMotion", False),
+        speed < 1 and request.options.get("superSlowMotion", False), zoom,
     )
     filters = f"trim=duration={span:.9f}," + filters
     render_command(["ffmpeg", "-y", "-nostdin", "-v", "error", *GRAPH_THREADS,
@@ -175,12 +212,39 @@ class ChunkGraph:
         index = len(self.inputs)
         self.inputs.append(segment.path)
         return self.node(f"[{index}:v]trim=start_frame={first - segment.start}:end_frame={last - segment.start},"
-                         f"setpts=PTS-STARTPTS,tpad=start_mode=clone:start={lead}:stop_mode=clone:stop={tail},"
-                         f"fps={self.request.fps},trim=end_frame={count},settb=1/{self.request.fps},setpts=N")
+                         f"setpts=PTS-STARTPTS,fps={self.request.fps},tpad=start_mode=clone:start={lead}:stop_mode=clone:stop={tail},"
+                         f"trim=end_frame={count},settb=1/{self.request.fps},setpts=N")
 
     def black(self, count):
         r = self.request
         return self.node(f"color=c=black:s={r.width}x{r.height}:r={r.fps},trim=end_frame={count},setsar=1,setpts=N")
+
+    def expansion(self, canvas, image, layer, start):
+        r = self.request
+        clip = layer.clip
+        offset = start - layer.start
+        duration = max(1, frame_at(clip.expansion_duration, r.fps) - 1)
+        if offset >= duration:
+            return image
+        role = clip.expansion_layout or "three-pane"
+        x, y, width, height = tile_bounds(role, clip.expansion_from, r.width, r.height)
+
+        def eased(expr):
+            phase = f"clip(({expr}+{offset})/{duration},0,1)"
+            return f"({phase}*{phase}*(3-2*{phase}))"
+
+        if role == "grid":
+            progress = eased("n")
+            scaled = self.node(f"{image}scale=w='2*trunc(({width}+({r.width}-{width})*{progress})/2)':"
+                               f"h='2*trunc(({height}+({r.height}-{height})*{progress})/2)':eval=frame,setsar=1")
+            placement = eased("n-1")
+            return self.node(f"{canvas}{scaled}overlay=x='{x}*(1-{placement})':y='{y}*(1-{placement})':shortest=1")
+        progress = eased("N")
+        left = f"{x}*(1-{progress})"
+        right = f"{x+width}+({r.width-x-width})*{progress}"
+        mask = f"if(between(X,{left},{right}),255,0)"
+        masked = self.node(f"{image}format=yuva420p,geq=lum='lum(X,Y)':cb='cb(X,Y)':cr='cr(X,Y)':a='{mask}'")
+        return self.node(f"{canvas}{masked}overlay=shortest=1")
 
     def scene(self, segments, stamp, start, end):
         layers = [segment for segment in segments if segment.start <= stamp < segment.end]
@@ -190,10 +254,19 @@ class ChunkGraph:
         layers.sort(key=lambda s: (not s.clip.underlay, s.role == "full-screen", s.clip.pane))
         if len(layers) == 1 and layers[0].role == "full-screen" and layers[0].clip.expansion_from is None:
             return self.slice(layers[0], start, end)
+        if layers and all(layer.role == layers[0].role for layer in layers):
+            count = {"grid": 4, "three-pane": 3}.get(layers[0].role, 0)
+            if count and {layer.clip.pane for layer in layers} == set(range(count)) and len(layers) == count:
+                inputs = "".join(self.slice(layer, start, end) for layer in layers)
+                layout = "|".join(f"{layer.x}_{layer.y}" for layer in layers)
+                return self.node(f"{inputs}xstack=inputs={count}:layout={layout}:shortest=1")
         canvas = self.black(end - start)
         for layer in layers:
             image = self.slice(layer, start, end)
-            canvas = self.node(f"{canvas}{image}overlay=x={layer.x}:y={layer.y}:shortest=1")
+            if layer.clip.expansion_from is not None:
+                canvas = self.expansion(canvas, image, layer, start)
+            else:
+                canvas = self.node(f"{canvas}{image}overlay=x={layer.x}:y={layer.y}:shortest=1")
         return canvas
 
     def piece(self, segments, start, end, transition):
@@ -227,13 +300,15 @@ class ChunkGraph:
 
 def render_chunks(request, work, frames):
     mode = layout_modes(request.options)[0]
-    sources = {}
+    sources, luma = {}, {}
     segments = []
     for index, clip in enumerate(request.clips):
         path = str(Path(clip.path).resolve())
         if path not in sources:
             sources[path] = VideoSource.from_probe(probe(path))
-        segment = normalize_clip(clip, index, request, work, sources[path], mode)
+            if request.options.get("colorTreatment") == "matched" and not clip.transition_overlay:
+                luma[path] = sample_luma(path, request.cancel)
+        segment = normalize_clip(clip, index, request, work, sources[path], mode, luma.get(path, 112))
         if segment:
             segments.append(segment)
         request.progress(54 + 14 * (index + 1) / len(request.clips),

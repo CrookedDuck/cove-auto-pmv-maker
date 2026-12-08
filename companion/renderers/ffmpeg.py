@@ -141,7 +141,7 @@ class VideoSource:
 
 
 def normalize_filters(fps, width, height, count, crop_center=0.5, speed=1, mirrored=False,
-                      full_height=False, crop_x=None, look=None, interpolate=False):
+                      full_height=False, crop_x=None, look=None, interpolate=False, zoom=1):
     """FFmpeg autorotates, then normalize display aspect and resample by timestamps."""
     filters = [f"setpts=(PTS-STARTPTS)/{speed:.10g}"]
     if interpolate:
@@ -153,6 +153,8 @@ def normalize_filters(fps, width, height, count, crop_center=0.5, speed=1, mirro
         filters += [f"scale=-2:{height}", f"pad=w='max(iw,{width})':h=ih:x=(ow-iw)/2:y=0"]
     else:
         filters.append(f"scale={width}:{height}:force_original_aspect_ratio=increase:force_divisible_by=2")
+    if zoom > 1:
+        filters.append(f"scale=w='ceil(iw*{zoom:.7f}/2)*2':h='ceil(ih*{zoom:.7f}/2)*2'")
     x = crop_x or f"clip(iw*{crop_center:.7f}-ow/2,0,iw-ow)"
     filters += [f"crop={width}:{height}:x='{x}':y=(ih-oh)/2", "setsar=1"]
     if look:
