@@ -12,7 +12,7 @@ import threading
 from dataclasses import replace
 from pathlib import Path
 
-from engine import log_command, run, probe
+from engine import filter_complex_file, log_command, run, probe
 from creative_pixels import (affine_motion, anamorphic, glow, interpolate, light_rays,
                              optical_flow_pair, outline_echo, person_mask, replace_sky,
                              sky_mask, swirly_bokeh, video_call, ease)
@@ -351,7 +351,7 @@ def prepare_creative_clips(clips, plans, options, folder, fps, cancel, progress,
             audio_graph = folder / f"shot-{index:05d}-audio.txt"
             audio_graph.write_text(_audio_filter(plan["knots"]), encoding="utf-8")
             run(["ffmpeg", "-y", "-v", "error", "-i", str(silent), "-ss", str(original.source_start),
-                 "-t", str(original.duration), "-i", original.path, "-filter_complex_script", str(audio_graph),
+                 "-t", str(original.duration), "-i", original.path, *filter_complex_file(audio_graph),
                  "-map", "0:v", "-map", "[audio]", "-c:v", "copy", "-c:a", "aac", "-b:a", "192k",
                  "-t", str(count / fps), str(target)], cancel=cancel, timeout=180)
             silent.unlink()

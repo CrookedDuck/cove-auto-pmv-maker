@@ -18,7 +18,7 @@ sys.path.insert(0, str(Path(__file__).parents[1] / "companion"))
 
 import server
 from creative_edit import FEATURES
-from engine import Clip, probe, run
+from engine import Clip, _filter_complex_file_option, filter_complex_file, probe, run
 from renderers.base import RenderRequest
 from renderers.ffmpeg import (FfmpegRenderer, VideoSource, concat_path, encoder_args, final_command,
                               frame_bounds, normalize_filters, select_encoder, validate_output)
@@ -28,6 +28,21 @@ from transition_edit import TRANSITIONS, prepare_transitions
 
 
 class FfmpegCommandTests(unittest.TestCase):
+    def test_filter_graph_files_use_the_option_supported_by_ffmpeg(self):
+        examples = (
+            (b"-filter_complex_script filename", "-filter_complex_script"),
+            (b"-filter_complex_script <filename>  deprecated, use -/filter_complex instead", "-/filter_complex"),
+            (b"-filter_complex <graph_description>  create a complex filtergraph", "-/filter_complex"),
+        )
+        self.addCleanup(_filter_complex_file_option.cache_clear)
+        path = Path("graphs") / "an audio mix.txt"
+        for help_text, option in examples:
+            with self.subTest(option=option, help_text=help_text), patch("engine.run", return_value=(help_text, b"")) as ffmpeg:
+                _filter_complex_file_option.cache_clear()
+                self.assertEqual(filter_complex_file(path), [option, str(path)])
+                self.assertEqual(filter_complex_file(path), [option, str(path)])
+                ffmpeg.assert_called_once()
+
     def test_round_timeline_endpoints_instead_of_rounding_durations(self):
         points = [0, .35, .70, 1.05, 1.40, 1.75]
         clips = [Clip(1, "/source.mp4", 2, end - start, start, 0, None, False)
