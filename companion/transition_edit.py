@@ -225,8 +225,10 @@ def encode_frames(path, frames, width, height, fps, cancel):
     log.unlink(missing_ok=True)
 
 
-def prepare_transitions(clips, beats, options, folder, width, height, fps, cancel, progress, *, native_families=()):
-    plans = plan_transitions(clips, beats, options, fps)
+def prepare_transitions(clips, beats, options, folder, width, height, fps, cancel, progress, *,
+                        native_families=(), plans=None):
+    if plans is None:
+        plans = plan_transitions(clips, beats, options, fps)
     if not plans:
         return [], []
     folder = Path(folder)

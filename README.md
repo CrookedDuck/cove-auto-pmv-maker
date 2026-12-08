@@ -103,3 +103,69 @@ The compatibility check now includes three creative-effect fixtures (25 fixtures
 Run `python -m unittest discover tests`, `python -m py_compile companion/*.py`, `dotnet run --project tests/PathChecks/PathChecks.csproj`, `dotnet run --project tests/EndpointChecks/EndpointChecks.csproj`, `dotnet run --project tests/LocalCompanionChecks/LocalCompanionChecks.csproj`, `dotnet build src/PmvMaker/PmvMaker.csproj`, and `cd frontend; npm run build`.
 
 Resolve starts only when you create a PMV or explicitly run the compatibility check. Opening settings, checking connection status, and polling validation status never launch Resolve.
+
+## Running on Linux
+
+The Linux companion defaults to FFmpeg. Use Python 3.11 or newer and install an FFmpeg build with ffprobe, libx264, libx265, and libsvtav1. Windows still defaults to Resolve Studio. Set `PMV_RENDERER=ffmpeg` or `PMV_RENDERER=resolve` to choose explicitly.
+
+### Native desktop
+
+Run these commands from the extension repository on the computer that will render:
+
+```sh
+python3 -m venv companion/.venv
+companion/.venv/bin/python -m pip install -r companion/requirements.txt
+./companion/start-companion.sh
+```
+
+The launcher listens on `127.0.0.1:8765` and stores a persistent token in `${XDG_CONFIG_HOME:-$HOME/.config}/cove-pmv-maker/token`. You can supply an existing token with `COVE_PMV_TOKEN` and set a different bind address with `COVE_PMV_HOST` or `--host`. Enter the token in Cove’s **External** companion settings, then run **Check renderer** and **Run renderer compatibility check**. FFmpeg saves its validation marker in `PMV_STATE_DIR`, or under `${XDG_STATE_HOME:-$HOME/.local/state}/cove-pmv-maker` by default.
+
+For a systemd user service, place the checkout at `~/.local/share/cove-auto-pmv-maker` or edit the two installation paths in `companion/cove-pmv-maker.service`. Copy the unit into `~/.config/systemd/user/`, put any bind/encoder overrides in `~/.config/cove-pmv-maker/environment`, then run:
+
+```sh
+systemctl --user daemon-reload
+systemctl --user enable --now cove-pmv-maker
+```
+
+### Cove on Synology, companion on a desktop
+
+1. Mount the NAS media share on the desktop, for example at `/mnt/synology/media`. Give the companion access to source files and write permission for the chosen output directory.
+2. Start the companion with `COVE_PMV_HOST` set to the desktop’s LAN IP. In Cove select **External**, enter `http://DESKTOP_IP:8765`, and enter the token. Allow inbound TCP 8765 on the desktop only from the NAS address as seen by the desktop. Keep the port off public interfaces.
+3. Save a path mapping from the path **inside the Cove container** to the path visible to the companion. For a Cove library at `/media/videos` and the example desktop mount, use:
+
+   ```json
+   [{"containerPrefix":"/media","hostPrefix":"/mnt/synology/media"}]
+   ```
+
+   Use Cove paths in its folder settings, such as `/media/videos/PMVs` for output. The companion writes the corresponding file under `/mnt/synology/media/videos/PMVs`, and Cove scans the original container path. Add another mapping if the music folder uses a different mount. POSIX path matching is case-sensitive.
+
+On an RTX 2070 Super, use `PMV_HW_ENCODER=nvenc` and choose H.264 or H.265 for GPU encoding. This card has no AV1 encoder, so AV1 falls back to CPU via `libsvtav1`. The current ONNX face detection, face matching, and person segmentation run through OpenCV on the desktop CPU. NVENC accelerates the final encode. You can inspect the chosen encoder for each codec with **Check renderer**.
+
+### Docker companion
+
+Build with the `companion/` directory as context. Create a private `pmv.env` file with `COVE_PMV_TOKEN` set to a random value of at least 24 characters. Create the host state directory before starting the container and give UID 1000 write access to it and the export directory.
+
+```sh
+docker build -t cove-pmv-companion companion
+docker run --rm --name cove-pmv-companion \
+  --env-file pmv.env -p 127.0.0.1:8765:8765 \
+  -v /mnt/synology/media:/media \
+  -v /var/lib/cove-pmv-maker:/state \
+  cove-pmv-companion
+```
+
+For Cove and the companion on the same Docker network, join both containers to that network and set the Cove URL to `http://cove-pmv-companion:8765`. For Cove on the NAS and the companion container on the desktop, publish `DESKTOP_IP:8765:8765` and restrict the desktop firewall as above. Map the Cove and companion container paths to the same underlying share. The sample volume makes `/media` the companion’s prefix.
+
+For NVIDIA, install NVIDIA Container Toolkit on the desktop and add `--gpus all -e NVIDIA_DRIVER_CAPABILITIES=video,compute,utility -e PMV_HW_ENCODER=nvenc`. For VAAPI, add `--device /dev/dri:/dev/dri`, allow the container user to access the host render group, and set `PMV_HW_ENCODER=vaapi`. `PMV_VAAPI_DEVICE` defaults to `/dev/dri/renderD128`. The companion tests each enabled hardware encoder and falls back to software where the device or codec cannot encode. Use `PMV_HW_ENCODER=auto` to try NVENC, then VAAPI. Software AV1 defaults to `PMV_AV1_PRESET=6` and `PMV_AV1_CRF=30`.
+
+FFmpeg uses lossless intermediates on temporary storage. Set `TMPDIR` to a writable local drive with room for them. Set `PMV_KEEP_TEMP=1` to keep failed render intermediates and find their directory in the Cove order log.
+
+### Shotcut project from a generated video
+
+Select **Save Shotcut project (.mlt)** in the job options to save it beside the MP4. You can also export one after rendering:
+
+```sh
+companion/.venv/bin/python companion/shotcut.py '/path/to/generated.mp4'
+```
+
+Keep the MP4 and the MLT file together. Shotcut opens the rendered video as individually trimmable timeline clips and places the finished mix on an audio track. The exporter uses cut times from the adjacent `.settings.json` receipt when available. With only an MP4, it estimates cuts using scene detection. Use `--scene-threshold` to tune detection, or add `--edl generated.edl` for a CMX3600 video cut list. The effects and pane compositions remain baked into the video, so editing individual source layers requires the original source footage and edit plan.

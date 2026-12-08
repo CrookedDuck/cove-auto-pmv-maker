@@ -18,7 +18,7 @@ def normalize_effect_inputs(clips, folder, cancel):
         key = (path, clip.source_start, clip.duration)
         if key not in prepared:
             if path not in sources:
-                sources[path] = VideoSource.from_probe(probe(path))
+                sources[path] = VideoSource.from_probe(probe(path, cancel=cancel))
             source = sources[path]
             fps = min(120, max(1, round(float(source.average_fps))))
             count = max(1, ceil(clip.duration * fps))

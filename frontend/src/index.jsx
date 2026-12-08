@@ -100,6 +100,7 @@ const optionHelp = {
   reencodeIncompatibleContainers: "Re-encode selected WMV/ASF ranges as H.264. If Resolve rejects an MP4 that actually contains Matroska data, remux selected ranges into MP4 without re-encoding its video. Saved projects keep these clips beside the .drp.",
   transitionFamilies: "Cuts switch immediately. Dissolves briefly blend the next clip over the previous one.",
   colorTreatment: "None leaves source colors alone. Match brightness samples the first two seconds of each used video. Warm and Cool apply subtle color shifts.",
+  saveShotcutProject: "Saves an editable Shotcut timeline beside the MP4 using the rendered video and original cut timing.",
   saveProject: "Exports a Resolve .drp project to the project folder, or beside the MP4 if that folder is blank.",
   scanToCove: "Imports the finished MP4 and queues a normal Cove scan for its cover, preview, sprite sheets, pHash, and MD5. Asset generation runs after the render order in Cove Jobs.",
   keepPerformers: "Copies the cast of source videos actually used in the PMV. Selected but unused videos contribute no tags. Face records are not required; a used compilation contributes its full cast.",
@@ -139,10 +140,11 @@ function HelpAction({ label, help, children }) {
   return <span className="pmv-action-help">{children}<InfoButton label={label} help={help} /></span>;
 }
 
-function FolderSetting({ label, help, value, onBrowse, onClear, optional }) {
+function FolderSetting({ label, help, value, onBrowse, onClear, onChange, optional }) {
   return <Control label={label} help={help}>{id => <div className="pmv-folder-row">
-    <input id={id} type="text" readOnly value={value || ""} placeholder="Choose a folder" />
-    <button type="button" onClick={onBrowse}>Browse folders</button>
+    <input id={id} type="text" readOnly={!onChange} value={value || ""} onChange={event => onChange?.(event.target.value)}
+      placeholder={onChange ? "Enter a Cove path" : "Choose a folder"} />
+    {onBrowse && <button type="button" onClick={onBrowse}>Browse folders</button>}
     {optional && value && <button type="button" onClick={onClear}>Clear</button>}
   </div>}</Control>;
 }
@@ -245,7 +247,7 @@ const defaultOptions = {
   motionIntensityMin: 0.15, motionIntensityMax: 0.35, flashIntensityMin: 0, flashIntensityMax: 0,
   glitchIntensityMin: 0, glitchIntensityMax: 0, colorTreatment: "natural", songTrimStart: null,
   songTrimEnd: null, outputFps: null, outputCodec: "av1", reencodeIncompatibleContainers: true,
-  saveProject: false, scanToCove: true,
+  saveProject: false, saveShotcutProject: false, scanToCove: true,
   keepPerformers: true, keepTags: true, addPmvTag: true, addAutoPmvTag: true
 };
 
@@ -361,7 +363,7 @@ function SegmentSection({ options, setOptions, allowEmptyInclude = false }) {
   </section>;
 }
 
-function OptionForm({ options, setOptions, portraitFaceControls = null }) {
+function OptionForm({ options, setOptions, portraitFaceControls = null, health = null }) {
   const set = (key, value) => setOptions(current => ({ ...current, [key]: value }));
   const modes = selectedModes(options);
   const portrait = modes.includes("three-pane");
@@ -399,7 +401,8 @@ function OptionForm({ options, setOptions, portraitFaceControls = null }) {
       <div className="pmv-checkbox-grid">{effectSections.map(([key, label, help]) => <Control key={key} label={label} help={help} className="pmv-toggle">{id => <input id={id} type="checkbox" checked={options[key] !== false} onChange={e => set(key, e.target.checked)} />}</Control>)}</div>
     </details>
     <details className="pmv-advanced"><summary>Advanced edit controls</summary><div className="pmv-grid">
-      <Control label="Render codec" help={optionHelp.outputCodec}>{id => <select id={id} value={options.outputCodec || "av1"} onChange={e => set("outputCodec", e.target.value)}><option value="h264">H.264 MP4</option><option value="h265">H.265 MP4</option><option value="av1">AV1 MP4</option></select>}</Control>
+      <Control label="Render codec" help={optionHelp.outputCodec}>{id => <select id={id} value={options.outputCodec || "av1"} onChange={e => set("outputCodec", e.target.value)}>{[["h264", "H.264"], ["h265", "H.265"], ["av1", "AV1"]].map(([codec, name]) =>
+        <option key={codec} value={codec} disabled={!!health?.unavailableCodecs?.[codec]}>{name} MP4{health?.encoders?.[codec] ? ` (${health.encoders[codec]})` : ""}</option>)}</select>}</Control>
       <RangeControl label="Clip length (sec)" help={optionHelp.clipLength} lower={options.minClipSeconds} upper={options.maxClipSeconds} minValue={0.25} maxValue={30} step={0.25} onChange={(lower, upper) => setOptions(current => ({ ...current, minClipSeconds: lower, maxClipSeconds: upper }))} />
       <Control label="Sampled clips progress through video" help={optionHelp.sampledClipsProgress} className="pmv-toggle">{id => <input id={id} type="checkbox" checked={options.sampledClipsProgress !== false} onChange={e => set("sampledClipsProgress", e.target.checked)} />}</Control>
       <Control label="Re-encode incompatible containers" help={optionHelp.reencodeIncompatibleContainers} className="pmv-toggle">{id => <input id={id} type="checkbox" checked={options.reencodeIncompatibleContainers !== false} onChange={e => set("reencodeIncompatibleContainers", e.target.checked)} />}</Control>
@@ -412,7 +415,8 @@ function OptionForm({ options, setOptions, portraitFaceControls = null }) {
       <Control label="FPS override" help={optionHelp.outputFps}>{id => <select id={id} value={options.outputFps ?? ""} onChange={e => set("outputFps", e.target.value ? Number(e.target.value) : null)}><option value="">Auto</option><option value="24">24 fps</option><option value="25">25 fps</option><option value="30">30 fps</option><option value="50">50 fps</option><option value="60">60 fps</option></select>}</Control>
       <Control label="Color matching" help={optionHelp.colorTreatment}>{id => <select id={id} value={options.colorTreatment} onChange={e => set("colorTreatment", e.target.value)}><option value="natural">None</option><option value="matched">Match brightness</option><option value="warm">Warm</option><option value="cool">Cool</option></select>}</Control>
     </div><div className="pmv-form-heading"><h5>Output and Cove metadata</h5><span>03</span></div><div className="pmv-checkbox-grid">
-      {[["saveProject", "Save project (.drp)"], ["scanToCove", "Scan to Cove"], ["keepPerformers", "Keep performers"], ["keepTags", "Keep used segment tags"], ["addPmvTag", "Add PMV tag"], ["addAutoPmvTag", "Add Auto_PMV tag"]].map(([key, label]) => <Control key={key} label={label} help={optionHelp[key]} className="pmv-toggle">{id => <input id={id} type="checkbox" checked={!!options[key]} onChange={e => set(key, e.target.checked)} />}</Control>)}
+      {[...(health?.supportsDrp === false ? [] : [["saveProject", "Save project (.drp)"]]),
+        ...(health?.supportsShotcut ? [["saveShotcutProject", "Save Shotcut project (.mlt)"]] : []), ["scanToCove", "Scan to Cove"], ["keepPerformers", "Keep performers"], ["keepTags", "Keep used segment tags"], ["addPmvTag", "Add PMV tag"], ["addAutoPmvTag", "Add Auto_PMV tag"]].map(([key, label]) => <Control key={key} label={label} help={optionHelp[key]} className="pmv-toggle">{id => <input id={id} type="checkbox" checked={!!options[key]} onChange={e => set(key, e.target.checked)} />}</Control>)}
     </div></details>
   </>;
 }
@@ -447,65 +451,79 @@ export function PmvSettingsPanel() {
   const set = (key, value) => setSettings(current => ({ ...current, [key]: value }));
   const defaults = { ...defaultOptions, ...settings.defaults };
   const automatic = settings.companionMode === "auto";
+  const manualPaths = health?.supportsFolderPicker === false;
+  const pathMapping = <Control label="Cove → companion path mappings (JSON)"
+    help="Pair the Cove container prefix with the companion prefix for the same files. Save mappings before checking a remote renderer.">{id =>
+    <textarea id={id} rows="4" value={mappingText} onChange={event => {
+      const value = event.target.value;
+      setMappingText(value);
+      try {
+        const mappings = JSON.parse(value);
+        if (!Array.isArray(mappings)) throw new Error();
+        set("pathMappings", mappings);
+        setMappingValid(true);
+        setError("");
+      } catch {
+        setMappingValid(false);
+        setError("Path mappings must be a JSON array.");
+      }
+    }} />}</Control>;
   const ready = !!settings.skipSetupChecks || !!health?.ok && validation?.state === "complete";
   const chooseFolder = path => { set(browsing, path); setBrowsing(null); };
   return <div className="pmv-settings">
-    {!ready && <div className="pmv-setup-banner"><strong>Setup required</strong><p>Connect Resolve and check compatibility, or skip setup and configure your first PMV.</p></div>}
-    <details className="pmv-panel pmv-checks" open={!ready}><summary>Resolve setup checks</summary>
-    {!ready && <p>These checks are optional at setup. Jobs still verify Resolve and media paths before rendering.</p>}
+    {!ready && <div className="pmv-setup-banner"><strong>Setup required</strong><p>Connect the companion and check renderer compatibility, or skip setup and configure your first PMV.</p></div>}
+    <details className="pmv-panel pmv-checks" open={!ready}><summary>Renderer setup checks</summary>
+    {!ready && <p>These checks are optional at setup. Jobs still verify the renderer and media paths before rendering.</p>}
     <div className="pmv-actions">
-      <HelpAction label="Check Resolve" help="Checks the Resolve connection and required media tools."><button type="button" onClick={async () => { try { setHealth(await api("/health")); setError(""); } catch (e) { setError(e.message); } }}>Check Resolve</button></HelpAction>
-      <HelpAction label="Run Resolve compatibility check" help="Renders short fixtures to check the installed Resolve version."><button type="button" disabled={validation?.state === "queued" || validation?.state === "running"} onClick={async () => { try { setValidation(await api("/validation", "POST")); setError(""); } catch (e) { setError(e.message); } }}>Run Resolve compatibility check</button></HelpAction>
-      {!ready && <button type="button" className="pmv-button-quiet" onClick={async () => { try { setSettings(await api("/settings", "PUT", { ...settings, skipSetupChecks: true })); setMessage("Setup checks skipped. PMV jobs will still check Resolve and media paths before rendering."); setError(""); } catch (e) { setError(e.message); } }}>Skip setup checks</button>}
+      <HelpAction label="Check renderer" help="Checks the companion renderer and required media tools."><button type="button" onClick={async () => { try { setHealth(await api("/health")); setError(""); } catch (e) { setError(e.message); } }}>Check renderer</button></HelpAction>
+      <HelpAction label="Run renderer compatibility check" help="Renders short fixtures to check the installed renderer."><button type="button" disabled={validation?.state === "queued" || validation?.state === "running"} onClick={async () => { try { setValidation(await api("/validation", "POST")); setError(""); } catch (e) { setError(e.message); } }}>Run renderer compatibility check</button></HelpAction>
+      {!ready && <button type="button" className="pmv-button-quiet" onClick={async () => { try { setSettings(await api("/settings", "PUT", { ...settings, skipSetupChecks: true })); setMessage("Setup checks skipped. PMV jobs will still check the renderer and media paths before rendering."); setError(""); } catch (e) { setError(e.message); } }}>Skip setup checks</button>}
     </div>
-    {settings.skipSetupChecks && <p className="pmv-setup-note">Setup checks skipped. PMV jobs still check Resolve and media paths before rendering.</p>}
-    {health && <p role="status">Resolve: {health.ok ? `${health.product} ${health.version} connected` : health.error}</p>}
+    {settings.skipSetupChecks && <p className="pmv-setup-note">Setup checks skipped. PMV jobs still check the renderer and media paths before rendering.</p>}
+    {health && <p role="status">Renderer: {health.ok ? (health.renderer === "ffmpeg" ? health.version : `${health.product} ${health.version} connected`) : health.error}</p>}
     {validation && validation.state !== "idle" && <p role="status">Compatibility check: {validation.message}{validation.error ? ` — ${validation.error}` : ""}</p>}
     </details>
     {!ready && !automatic && <details><summary>External companion connection (Docker)</summary>
-      <p>Download and start the bundled Windows companion, then save its URL and token before checking Resolve.</p>
+      <p>Start the Linux companion or download the bundled Windows companion. Enter its URL, token, and path mappings.</p>
       <button type="button" onClick={async () => { try { await downloadCompanion(); setMessage("Companion ZIP downloaded."); } catch (e) { setError(e.message); } }}>Download Windows companion</button>
       <div className="pmv-grid">
-      <Control label="Companion URL" help="The address shown by the Windows companion.">{id => <input id={id} value={settings.companionUrl || ""} onChange={e => set("companionUrl", e.target.value)} />}</Control>
-      <Control label="Companion token" help="The private token shown by the Windows companion.">{id => <input id={id} type="password" value={settings.companionToken || ""} onChange={e => set("companionToken", e.target.value)} />}</Control>
-      <button type="button" onClick={async () => { try { setSettings(await api("/settings", "PUT", settings)); setHealth(await api("/health")); setError(""); } catch (e) { setError(e.message); } }}>Save connection</button>
+      <Control label="Companion URL" help="The address of the desktop or container running the companion.">{id => <input id={id} value={settings.companionUrl || ""} onChange={e => set("companionUrl", e.target.value)} />}</Control>
+      <Control label="Companion token" help="The companion’s private token.">{id => <input id={id} type="password" value={settings.companionToken || ""} onChange={e => set("companionToken", e.target.value)} />}</Control>
+      {pathMapping}
+      <button type="button" disabled={!mappingValid} onClick={async () => { try { setSettings(await api("/settings", "PUT", settings)); setHealth(await api("/health")); setError(""); } catch (e) { setError(e.message); } }}>Save connection</button>
     </div></details>}
     {ready && <>
-    <section className="pmv-panel"><div className="pmv-section-heading"><h4>Connection</h4><p>How Cove reaches the Windows Resolve companion.</p></div>
-    <Control label="Connection" help="Automatic starts the bundled Windows engine with Cove. External connects to the Windows companion when Cove runs in Docker or on another PC.">{id => <select id={id} value={settings.companionMode || "auto"} onChange={e => set("companionMode", e.target.value)}><option value="auto">Automatic (native Windows Cove)</option><option value="external">External (Docker or another PC)</option></select>}</Control>
+    <section className="pmv-panel"><div className="pmv-section-heading"><h4>Connection</h4><p>How Cove reaches the render companion.</p></div>
+    <Control label="Connection" help="Automatic starts the bundled Windows engine with Cove. External connects to a companion running separately from Cove.">{id => <select id={id} value={settings.companionMode || "auto"} onChange={e => set("companionMode", e.target.value)}><option value="auto">Automatic (native Windows Cove)</option><option value="external">External (Docker or another PC)</option></select>}</Control>
     {automatic ? <>
       <p>Cove starts the bundled engine in your Windows desktop session. No download, launcher, URL, or token is needed.</p>
       <p role="status">Engine: {local ? local.running ? "running" : local.error || "stopped" : "checking…"}</p>
       <div className="pmv-actions"><HelpAction label="Restart engine" help="Restarts the bundled Windows engine after a Resolve scripting change. An active PMV job will be interrupted."><button type="button" onClick={async () => { try { setLocal(await api("/local-companion/start", "POST")); setHealth(null); setError(""); } catch (e) { setError(e.message); } }}>Restart engine</button></HelpAction></div>
       <small>Restart the engine after changing Resolve's scripting setting. This interrupts any active PMV render.</small>
     </> : <details open><summary>External companion setup</summary>
-      <p>For Cove in Docker, run the bundled companion on the Windows desktop and connect it here.</p>
+      <p>For Cove in Docker, enter the URL and token of the companion on your desktop or in a separate container.</p>
       <div className="pmv-actions"><HelpAction label="Download Windows companion" help="Downloads the matching Windows companion ZIP for external or Docker mode."><button type="button" onClick={async () => { try { await downloadCompanion(); setMessage("Companion ZIP downloaded."); } catch (e) { setError(e.message); } }}>Download Windows companion</button></HelpAction></div>
-      <small>Extract the ZIP, run Start Companion Docker.cmd, then enter the displayed URL and token.</small>
+      <small>Linux uses start-companion.sh. Windows uses Start Companion Docker.cmd.</small>
       <div className="pmv-grid">
-        {[["companionUrl", "Companion URL", "The local network address printed by the Windows companion."], ["companionToken", "Companion token", "The private token printed by the Windows companion. Leave blank to keep a saved token."]].map(([key, label, help]) => <Control key={key} label={label} help={help}>{id => <input id={id} type={key === "companionToken" ? "password" : "text"} value={settings[key] || ""} onChange={e => set(key, e.target.value)} />}</Control>)}
+        {[["companionUrl", "Companion URL", "The local network address of the companion."], ["companionToken", "Companion token", "The companion’s private token. Leave blank to keep a saved token."]].map(([key, label, help]) => <Control key={key} label={label} help={help}>{id => <input id={id} type={key === "companionToken" ? "password" : "text"} value={settings[key] || ""} onChange={e => set(key, e.target.value)} />}</Control>)}
       </div>
       {settings.companionConfigured && <small>A companion token is saved. Leave the field blank to keep it.</small>}
-      <Control label="Container → Windows path mappings (JSON)" help="For Docker, pair each Cove container path with the Windows path that points to the same files. Save mappings before browsing folders.">{id => <textarea id={id} rows="4" value={mappingText} onChange={e => {
-        setMappingText(e.target.value);
-        try { const value = JSON.parse(e.target.value); if (!Array.isArray(value)) throw new Error(); set("pathMappings", value); setMappingValid(true); setError(""); }
-        catch { setMappingValid(false); setError("Path mappings must be a JSON array."); }
-      }} />}</Control>
+      {pathMapping}
     </details>}
     </section>
     <section className="pmv-panel"><div className="pmv-section-heading"><h4>Folders</h4><p>Output stays inside a Cove video library. Music and project files can live elsewhere.</p></div>
     <div className="pmv-grid">
-      <FolderSetting label="Output folder" help="Where finished MP4 files are saved. Choose a Cove video library folder so Cove can scan the result." value={settings.outputFolder} onBrowse={() => setBrowsing("outputFolder")} />
-      <FolderSetting label="Configured music folder (optional)" help="Choose the folder containing your backing songs. Its subfolders appear in Create PMV. You can also upload a song in that popup without configuring this folder." value={settings.musicFolder} onBrowse={() => setBrowsing("musicFolder")} onClear={() => set("musicFolder", "")} optional />
+      <FolderSetting label="Output folder" help="Where finished MP4 files are saved. Choose a Cove video library folder so Cove can scan the result." value={settings.outputFolder} onChange={manualPaths ? path => set("outputFolder", path) : undefined} onBrowse={() => setBrowsing("outputFolder")} />
+      <FolderSetting label="Configured music folder (optional)" help="Choose the folder containing your backing songs. Its subfolders appear in Create PMV. You can also upload a song in that popup without configuring this folder." value={settings.musicFolder} onChange={manualPaths ? path => set("musicFolder", path) : undefined} onBrowse={() => setBrowsing("musicFolder")} onClear={() => set("musicFolder", "")} optional />
     </div>
     {browsing && browsing !== "projectFolder" && <FolderPicker kind={browsing} current={settings[browsing]} onChoose={chooseFolder} onClose={() => setBrowsing(null)} />}
-    <details><summary>Advanced settings</summary><div className="pmv-grid"><FolderSetting label="Project folder (optional)" help="Where exported Resolve .drp files go when Save project is enabled. Leave blank to save beside the MP4." value={settings.projectFolder} onBrowse={() => setBrowsing("projectFolder")} onClear={() => set("projectFolder", "")} optional /></div>
-      {browsing === "projectFolder" && <FolderPicker kind={browsing} current={settings.projectFolder} onChoose={chooseFolder} onClose={() => setBrowsing(null)} />}</details>
+    {health?.supportsDrp !== false && <details><summary>Advanced settings</summary><div className="pmv-grid"><FolderSetting label="Project folder (optional)" help="Where exported Resolve .drp files go when Save project is enabled. Leave blank to save beside the MP4." value={settings.projectFolder} onBrowse={() => setBrowsing("projectFolder")} onClear={() => set("projectFolder", "")} optional /></div>
+      {browsing === "projectFolder" && <FolderPicker kind={browsing} current={settings.projectFolder} onChoose={chooseFolder} onClose={() => setBrowsing(null)} />}</details>}
     </section>
     <section className="pmv-panel"><div className="pmv-section-heading"><h4>Job defaults</h4><p>These choices appear in each Create PMV popup and can be changed per job.</p></div>
       <div className="pmv-grid"><Control label="Default backing audio source" help="Choose the audio source shown when Create PMV opens.">{id => <select id={id} value={settings.defaultAudioKind || "cove"} onChange={e => set("defaultAudioKind", e.target.value)}><option value="cove">Cove audio</option><option value="folder">Configured music folder</option><option value="upload">Choose song file</option><option value="youtube">YouTube URL</option><option value="video">Cove video audio</option></select>}</Control></div>
       <SegmentSection options={defaults} allowEmptyInclude setOptions={value => set("defaults", typeof value === "function" ? value(defaults) : value)} />
-      <OptionForm options={defaults} setOptions={value => set("defaults", typeof value === "function" ? value(defaults) : value)}
+      <OptionForm options={defaults} health={health} setOptions={value => set("defaults", typeof value === "function" ? value(defaults) : value)}
         portraitFaceControls={<Control label="Default face performer gender" help="Prefilters performers from each source video by Cove gender metadata when Triple portrait face matching is selected.">{id => <select id={id} value={settings.defaultFaceGender || "female"} onChange={e => set("defaultFaceGender", e.target.value)}><option value="female">Female</option><option value="male">Male</option><option value="trans">Trans performers</option><option value="all">All performers</option></select>}</Control>} /></section>
     <div className="pmv-settings-footer"><button className="pmv-button-primary" disabled={!automatic && !mappingValid} onClick={async () => { try { setSettings(await api("/settings", "PUT", settings)); if (automatic) setLocal(await api("/local-companion")); setMessage("Settings saved."); setError(""); } catch (e) { setError(e.message); } }}>Save settings</button></div>
     </>}
@@ -598,6 +616,12 @@ function MusicTree({ selectedPath, playingUrl, onSelect, onPreview }) {
 
 function PmvDialog({ context, close }) {
   const [settings, , settingsError] = useSettings("/defaults");
+  const [health, setHealth] = useState(null);
+  useEffect(() => {
+    let active = true;
+    api("/health").then(result => { if (active) setHealth(result); }).catch(() => {});
+    return () => { active = false; };
+  }, []);
   const [options, setOptions] = useState(defaultOptions);
   const [audio, setAudio] = useState({ kind: "cove" });
   const [faceIds, setFaceIds] = useState([]);
@@ -790,7 +814,7 @@ function PmvDialog({ context, close }) {
     </div>{!audioReady && <small className="pmv-audio-hint">Choose a backing track to enable Create.</small>}<audio ref={audioPlayer} className="pmv-audio-preview" controls style={{ display: previewUrl ? "block" : "none" }}
       onEnded={() => setPlayingUrl("")} onPause={() => setPlayingUrl("")}
       onError={() => { setPlayingUrl(""); setError("Could not play this track. Check that Cove can read it and your account can stream audio."); }} /></fieldset>
-    <OptionForm options={options} setOptions={setOptions} portraitFaceControls={portraitFaceControls} />
+    <OptionForm options={options} setOptions={setOptions} health={health} portraitFaceControls={portraitFaceControls} />
     <fieldset className="pmv-cart"><legend>Comparison cart · {cart.length}/20</legend>
       <p>Add a version, change a few settings, and add another. Processing groups them under one searchable ORDER number.</p>
       <Control label="Version name (optional)" help="Included in the output filename alongside the order number and version index.">{id => <input id={id} value={variantName} maxLength={80} placeholder={options.style} onChange={e => setVariantName(e.target.value)} />}</Control>

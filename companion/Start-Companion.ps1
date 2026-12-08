@@ -56,7 +56,7 @@ try {
     Write-Host "Companion token for Cove: $token"
     Write-Host 'The token is saved in .companion-token and reused next time.'
     if ($Docker) { Write-Host "Allow TCP 8765 only from Docker's network in Windows Firewall." }
-    if (-not (Test-Path -LiteralPath (Join-Path $companionDir 'validated-version.json'))) {
+    if ($env:PMV_RENDERER -ne 'ffmpeg' -and -not (Test-Path -LiteralPath (Join-Path $companionDir 'validated-version.json'))) {
         Write-Host 'Before rendering, run Validate Resolve.cmd once with Resolve Studio open.'
     }
     Write-Host 'Keep this window open while making PMVs. Press Ctrl+C to stop.'

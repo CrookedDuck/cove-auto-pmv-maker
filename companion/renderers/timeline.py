@@ -212,7 +212,7 @@ class ChunkGraph:
         index = len(self.inputs)
         self.inputs.append(segment.path)
         return self.node(f"[{index}:v]trim=start_frame={first - segment.start}:end_frame={last - segment.start},"
-                         f"setpts=PTS-STARTPTS,fps={self.request.fps},tpad=start_mode=clone:start={lead}:stop_mode=clone:stop={tail},"
+                         f"setpts=PTS-STARTPTS,fps={self.request.fps}:eof_action=pass,tpad=start_mode=clone:start={lead}:stop_mode=clone:stop={tail},"
                          f"trim=end_frame={count},settb=1/{self.request.fps},setpts=N")
 
     def black(self, count):
@@ -224,8 +224,6 @@ class ChunkGraph:
         clip = layer.clip
         offset = start - layer.start
         duration = max(1, frame_at(clip.expansion_duration, r.fps) - 1)
-        if offset >= duration:
-            return image
         role = clip.expansion_layout or "three-pane"
         x, y, width, height = tile_bounds(role, clip.expansion_from, r.width, r.height)
 
@@ -252,8 +250,11 @@ class ChunkGraph:
         if overlays:
             return self.slice(overlays[-1], start, end)
         layers.sort(key=lambda s: (not s.clip.underlay, s.role == "full-screen", s.clip.pane))
-        if len(layers) == 1 and layers[0].role == "full-screen" and layers[0].clip.expansion_from is None:
-            return self.slice(layers[0], start, end)
+        if layers and layers[-1].role == "full-screen":
+            top = layers[-1]
+            expansion_frames = frame_at(top.clip.expansion_duration, self.request.fps)
+            if top.clip.expansion_from is None or start >= top.start + expansion_frames:
+                return self.slice(top, start, end)
         if layers and all(layer.role == layers[0].role for layer in layers):
             count = {"grid": 4, "three-pane": 3}.get(layers[0].role, 0)
             if count and {layer.clip.pane for layer in layers} == set(range(count)) and len(layers) == count:
@@ -270,20 +271,25 @@ class ChunkGraph:
         return canvas
 
     def piece(self, segments, start, end, transition):
-        if transition is None:
-            return self.scene(segments, start, start, end)
         fps = self.request.fps
-        cut = frame_at(transition["cut"], fps)
-        outgoing = self.scene(segments, cut - 1, start, end)
-        incoming = self.scene(segments, cut, start, end)
-        family = transition["family"]
-        effect = {"dissolve": "fade", "slideTransitions":
-                  "slideup" if transition.get("direction", 1) > 0 else "slidedown"}[family]
-        duration = seconds(end - start - 1, fps)
-        a = self.node(f"{outgoing}format=yuv444p,fps={fps}")
-        b = self.node(f"{incoming}format=yuv444p,fps={fps}")
-        return self.node(f"{a}{b}xfade=transition={effect}:duration={duration}:offset=0,"
-                         f"trim=end_frame={end-start},format=yuv420p,settb=1/{fps},setpts=N")
+        if transition is None:
+            image = self.scene(segments, start, start, end)
+        else:
+            cut = frame_at(transition["cut"], fps)
+            outgoing = self.scene(segments, cut - 1, start, end)
+            incoming = self.scene(segments, cut, start, end)
+            family = transition["family"]
+            effect = {"dissolve": "fade", "slideTransitions":
+                      "slideup" if transition.get("direction", 1) > 0 else "slidedown"}[family]
+            duration = seconds(end - start - 1, fps)
+            a = self.node(f"{outgoing}format=yuv444p,fps={fps}:eof_action=pass")
+            b = self.node(f"{incoming}format=yuv444p,fps={fps}:eof_action=pass")
+            image = self.node(f"{a}{b}xfade=transition={effect}:duration={duration}:offset=0,format=yuv420p")
+        # Framesync can shorten an interval at the last input EOF. Keep that
+        # correction local so subsequent beat boundaries never move.
+        count = end - start
+        return self.node(f"{image}fps={fps}:eof_action=pass,tpad=stop_mode=clone:stop={count},"
+                         f"trim=end_frame={count},settb=1/{fps},setpts=N")
 
     def write(self, work, index, frames):
         names = "".join(self.outputs)
@@ -294,6 +300,7 @@ class ChunkGraph:
         inputs = [arg for path in self.inputs for arg in ("-threads", "1", "-i", str(path))]
         render_command(["ffmpeg", "-y", "-nostdin", "-v", "error", *GRAPH_THREADS, *inputs,
                         "-filter_complex_script", str(script), "-map", label, "-frames:v", str(frames),
+                        "-r", str(self.request.fps),
                         *INTERMEDIATE, str(chunk)], self.request)
         return chunk
 
@@ -305,7 +312,7 @@ def render_chunks(request, work, frames):
     for index, clip in enumerate(request.clips):
         path = str(Path(clip.path).resolve())
         if path not in sources:
-            sources[path] = VideoSource.from_probe(probe(path))
+            sources[path] = VideoSource.from_probe(probe(path, cancel=request.cancel))
             if request.options.get("colorTreatment") == "matched" and not clip.transition_overlay:
                 luma[path] = sample_luma(path, request.cancel)
         segment = normalize_clip(clip, index, request, work, sources[path], mode, luma.get(path, 112))

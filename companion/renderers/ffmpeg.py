@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import json
 import os
+import secrets
+import shutil
 import shlex
 import subprocess
 import threading
@@ -11,6 +13,7 @@ from dataclasses import dataclass
 from fractions import Fraction
 from functools import lru_cache
 from pathlib import Path
+from tempfile import mkdtemp
 
 from engine import probe, run
 
@@ -90,7 +93,7 @@ def select_encoder(codec, encoders, hardware="off", device="/dev/dri/renderD128"
 
 
 def frame_at(seconds, fps):
-    return round(seconds * fps)
+    return round(round(seconds * fps, 9))
 
 
 def frame_bounds(clip, fps):
@@ -145,7 +148,8 @@ def normalize_filters(fps, width, height, count, crop_center=0.5, speed=1, mirro
     """FFmpeg autorotates, then normalize display aspect and resample by timestamps."""
     filters = [f"setpts=(PTS-STARTPTS)/{speed:.10g}"]
     if interpolate:
-        filters += [f"minterpolate=fps={fps}:mi_mode=mci:mc_mode=aobmc:vsbmc=1"]
+        filters += ["fps=60", "tpad=stop_mode=clone:stop=4",
+                    f"minterpolate=fps={fps}:mi_mode=mci:mc_mode=aobmc:vsbmc=1"]
     filters += [f"fps={fps}", "scale=w='max(2,trunc(iw*sar/2)*2)':h=ih", "setsar=1"]
     if mirrored:
         filters.append("hflip")
@@ -279,6 +283,21 @@ class FfmpegRenderer(Renderer):
                 "unavailableCodecs": unavailable, "validated": marker.get("version") == version and marker.get("schema") == 1}
 
     def render(self, request):
+        request.work_dir.mkdir(parents=True, exist_ok=True)
+        work = Path(mkdtemp(prefix="ffmpeg-", dir=request.work_dir))
+        keep = False
+        try:
+            return self._render(request, work)
+        except Exception as exc:
+            keep = os.getenv("PMV_KEEP_TEMP") == "1" and not isinstance(exc, InterruptedError)
+            if keep:
+                request.log(f"Kept FFmpeg intermediates at {work}")
+            raise
+        finally:
+            if not keep:
+                shutil.rmtree(work, ignore_errors=True)
+
+    def _render(self, request, work):
         from .timeline import render_chunks
         if not request.clips:
             raise ValueError("Cannot render an empty edit")
@@ -290,8 +309,6 @@ class FfmpegRenderer(Renderer):
             raise ValueError("The edit must contain at least one frame")
         codec = request.options.get("outputCodec", "av1")
         encoder = self.check_codec(codec)
-        work = request.work_dir / "ffmpeg"
-        work.mkdir(parents=True, exist_ok=True)
         version = ffmpeg_version()
         request.progress(53, f"Normalizing clips for FFmpeg ({encoder})")
         chunks = render_chunks(request, work, frames)
@@ -305,10 +322,8 @@ class FfmpegRenderer(Renderer):
                              request, frames)
         validate_output(partial, frames, request.width, request.height, request.fps, codec)
         # Work and output directories can be on different filesystems.
-        import shutil
-        import tempfile
-        with tempfile.NamedTemporaryFile(prefix=".pmv-", suffix=".mp4", dir=output.parent, delete=False) as target:
-            staging = Path(target.name)
+        staging = output.with_name(f".pmv-{secrets.token_hex(8)}.mp4")
+        with staging.open("xb") as target:
             try:
                 with partial.open("rb") as source:
                     shutil.copyfileobj(source, target)
