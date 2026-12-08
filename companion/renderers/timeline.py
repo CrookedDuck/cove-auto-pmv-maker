@@ -1,0 +1,185 @@
+"""Normalize clips and assemble bounded, frame-exact timeline chunks."""
+from __future__ import annotations
+
+from dataclasses import dataclass
+from pathlib import Path
+
+from engine import layout_modes, probe
+
+from .ffmpeg import (GRAPH_THREADS, INTERMEDIATE, VideoSource, frame_at, frame_bounds,
+                     normalize_filters, render_command, seconds)
+
+
+CHUNK_PIECES = 24
+
+
+@dataclass
+class Segment:
+    clip: object
+    path: Path
+    start: int
+    end: int
+    role: str
+    x: int
+    y: int
+    width: int
+    height: int
+
+
+def tile_bounds(role, pane, width, height):
+    if role == "three-pane":
+        cols, rows = 3, 1
+    elif role == "grid":
+        cols, rows = 2, 2
+    else:
+        return 0, 0, width, height
+    col, row = pane % cols, pane // cols
+    left, right = (2 * round(n * width / cols / 2) for n in (col, col + 1))
+    top, bottom = (2 * round(n * height / rows / 2) for n in (row, row + 1))
+    return left, top, right - left, bottom - top
+
+
+def face_expression(track, fps, mirrored):
+    if not track:
+        return None
+    points = [(max(0, frame_at(at, fps)), 1 - center if mirrored else center) for at, center in track]
+    # Match Resolve's crop changes at the midpoint between measured face positions.
+    expression = f"{points[-1][1]:.7f}"
+    for (first, center), (second, _) in reversed(list(zip(points, points[1:]))):
+        expression = f"if(lt(n,{(first + second) / 2:g}),{center:.7f},{expression})"
+    return f"clip(iw*({expression})-ow/2,0,iw-ow)"
+
+
+def normalize_clip(clip, index, request, root, source, mode):
+    start, end = frame_bounds(clip, request.fps)
+    if end <= start:
+        return None
+    role = clip.layout_role or mode
+    x, y, width, height = tile_bounds(role, clip.pane, request.width, request.height)
+    target = root / f"segment-{index:06d}.nut"
+    crop_center = .5 if role == "full-screen" else clip.crop_center
+    mirrored = clip.mirrored and role != "full-screen"
+    if mirrored:
+        crop_center = 1 - crop_center
+    track = clip.face_track if role == "three-pane" else ()
+    color = request.options.get("colorTreatment", "natural")
+    grade = None if clip.transition_overlay else {
+        "warm": "colorbalance=rs=.025:bs=-.025:rm=.025:bm=-.025:rh=.025:bh=-.025",
+        "cool": "colorbalance=rs=-.025:bs=.025:rm=-.025:bm=.025:rh=-.025:bh=.025",
+    }.get(color)
+    # Retiming is already baked by prepare_creative_clips in the order pipeline.
+    speed = getattr(clip, "speed", 1.0)
+    if speed <= 0:
+        raise ValueError("Clip speed must be positive")
+    span = clip.duration * speed
+    seek = max(0.0, clip.source_start)
+    # A legacy edit can request longer than the source. Keep its tail in place.
+    if source.duration:
+        seek = min(seek, max(0.0, source.duration - 1 / float(source.average_fps)))
+    filters = normalize_filters(
+        request.fps, width, height, end - start, crop_center, speed, mirrored,
+        role == "three-pane" and request.options.get("selectionMode") == "face",
+        face_expression(track, request.fps, mirrored), grade,
+        speed < 1 and request.options.get("superSlowMotion", False),
+    )
+    filters = f"trim=duration={span:.9f}," + filters
+    render_command(["ffmpeg", "-y", "-nostdin", "-v", "error", *GRAPH_THREADS,
+                    "-ss", f"{seek:.9f}", "-threads", "2", "-i", str(Path(clip.path).resolve()),
+                    "-map", "0:V:0", "-vf", filters, "-frames:v", str(end - start),
+                    *INTERMEDIATE, str(target)], request)
+    return Segment(clip, target, start, end, role, x, y, width, height)
+
+
+def timeline_pieces(segments, frames, transitions=()):
+    """Yield half-open intervals. Transitions occupy existing frame positions."""
+    edges = {0, frames}
+    for segment in segments:
+        edges.update((max(0, min(frames, segment.start)), max(0, min(frames, segment.end))))
+    for trans in transitions:
+        edges.update((trans["startFrame"], trans["startFrame"] + trans["frames"]))
+    edges = sorted(edges)
+    return list(zip(edges, edges[1:]))
+
+
+class ChunkGraph:
+    def __init__(self, request):
+        self.request = request
+        self.inputs = []
+        self.filters = []
+
+    def node(self, expression):
+        name = f"n{len(self.filters)}"
+        self.filters.append(f"{expression}[{name}]")
+        return f"[{name}]"
+
+    def slice(self, segment, start, end):
+        count = end - start
+        # Freeze the nearest chosen frame when a centered transition asks for
+        # a handle beyond the edit. The chosen source range is never expanded.
+        first = min(max(start, segment.start), segment.end - 1)
+        last = max(first + 1, min(end, segment.end))
+        lead = min(count - 1, max(0, first - start))
+        if end <= segment.start:
+            lead = count - 1
+        tail = max(0, count - (last - first) - lead)
+        index = len(self.inputs)
+        self.inputs.append(segment.path)
+        return self.node(f"[{index}:v]trim=start_frame={first - segment.start}:end_frame={last - segment.start},"
+                         f"setpts=PTS-STARTPTS,tpad=start_mode=clone:start={lead}:stop_mode=clone:stop={tail},"
+                         f"fps={self.request.fps},trim=end_frame={count},settb=1/{self.request.fps},setpts=N")
+
+    def black(self, count):
+        r = self.request
+        return self.node(f"color=c=black:s={r.width}x{r.height}:r={r.fps},trim=end_frame={count},setsar=1,setpts=N")
+
+    def scene(self, segments, stamp, start, end):
+        layers = [segment for segment in segments if segment.start <= stamp < segment.end]
+        overlays = [s for s in layers if s.clip.transition_overlay]
+        if overlays:
+            return self.slice(overlays[-1], start, end)
+        layers.sort(key=lambda s: (not s.clip.underlay, s.role == "full-screen", s.clip.pane))
+        if len(layers) == 1 and layers[0].role == "full-screen" and layers[0].clip.expansion_from is None:
+            return self.slice(layers[0], start, end)
+        canvas = self.black(end - start)
+        for layer in layers:
+            image = self.slice(layer, start, end)
+            canvas = self.node(f"{canvas}{image}overlay=x={layer.x}:y={layer.y}:shortest=1")
+        return canvas
+
+    def write(self, work, index, frames):
+        names = "".join(self.outputs)
+        label = self.node(f"{names}concat=n={len(self.outputs)}:v=1:a=0,settb=1/{self.request.fps},setpts=N")
+        script = work / f"chunk-{index:05d}.txt"
+        script.write_text(";\n".join(self.filters), encoding="utf-8")
+        chunk = work / f"chunk-{index:05d}.nut"
+        inputs = [arg for path in self.inputs for arg in ("-threads", "1", "-i", str(path))]
+        render_command(["ffmpeg", "-y", "-nostdin", "-v", "error", *GRAPH_THREADS, *inputs,
+                        "-filter_complex_script", str(script), "-map", label, "-frames:v", str(frames),
+                        *INTERMEDIATE, str(chunk)], self.request)
+        return chunk
+
+
+def render_chunks(request, work, frames):
+    mode = layout_modes(request.options)[0]
+    sources = {}
+    segments = []
+    for index, clip in enumerate(request.clips):
+        path = str(Path(clip.path).resolve())
+        if path not in sources:
+            sources[path] = VideoSource.from_probe(probe(path))
+        segment = normalize_clip(clip, index, request, work, sources[path], mode)
+        if segment:
+            segments.append(segment)
+        request.progress(54 + 14 * (index + 1) / len(request.clips),
+                         f"Normalized clip {index + 1}/{len(request.clips)}")
+    pieces = timeline_pieces(segments, frames)
+    chunks = []
+    for offset in range(0, len(pieces), CHUNK_PIECES):
+        group = pieces[offset:offset + CHUNK_PIECES]
+        graph = ChunkGraph(request)
+        graph.outputs = [graph.scene(segments, start, start, end) for start, end in group]
+        count = group[-1][1] - group[0][0]
+        chunks.append((graph.write(work, len(chunks), count), count))
+        request.progress(68 + 10 * min(len(pieces), offset + len(group)) / len(pieces),
+                         f"Assembled {offset + len(group)}/{len(pieces)} timeline sections")
+    return chunks
