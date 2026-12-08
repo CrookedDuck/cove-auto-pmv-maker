@@ -100,6 +100,7 @@ public sealed class PmvOptions
     public string OutputCodec { get; set; } = "av1";
     public bool ReencodeIncompatibleContainers { get; set; } = true;
     public bool SaveProject { get; set; }
+    public bool SaveShotcutProject { get; set; }
     public bool ScanToCove { get; set; } = true;
     public bool KeepPerformers { get; set; } = true;
     public bool KeepTags { get; set; } = true;

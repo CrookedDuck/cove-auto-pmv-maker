@@ -1,4 +1,4 @@
-"""Render short fixtures through Resolve Studio. Requires local scripting access."""
+"""Render the existing 25 compatibility fixtures with the selected backend."""
 from __future__ import annotations
 
 import json
@@ -7,13 +7,32 @@ import threading
 from pathlib import Path
 
 from engine import Clip, audio_duration, beat_grid, choose_format, edit_plan, mix_audio, probe, run
-from resolve_adapter import VALIDATION, VALIDATION_SCHEMA, connect, render
+from renderers.base import RenderRequest, get_renderer, renderer_name
+
+
+def render_fixture(clips, audio, output, width, height, fps, options, cancel, progress, transitions=()):
+    if renderer_name() == "resolve":
+        from resolve_adapter import render
+        return render(clips, audio, str(output), width, height, fps, options, "", cancel, progress,
+                      require_validation=False)
+    renderer = get_renderer()
+    with tempfile.TemporaryDirectory(prefix="render-", dir=Path(output).parent) as work:
+        return renderer.render(RenderRequest(
+            clips, audio, str(output), width, height, fps, options, Path(work), cancel, progress,
+            require_validation=False, transitions=list(transitions), log=lambda _message: None))
 
 
 def main(automated=False, progress=None, limit=None):
-    resolve = connect(require_validation=False, allow_launch=True)
-    if not resolve.GetProjectManager().GetCurrentDatabase():
-        raise RuntimeError("Resolve has no active project library. Open an editable project from a local library in Resolve, then retry the compatibility check.")
+    is_resolve = renderer_name() == "resolve"
+    if is_resolve:
+        from resolve_adapter import VALIDATION, VALIDATION_SCHEMA, connect
+        resolve = connect(require_validation=False, allow_launch=True)
+        if not resolve.GetProjectManager().GetCurrentDatabase():
+            raise RuntimeError("Resolve has no active project library. Open an editable project from a local library in Resolve, then retry the compatibility check.")
+        product, version, marker, schema = resolve.GetProductName(), resolve.GetVersionString(), VALIDATION, VALIDATION_SCHEMA
+    else:
+        from renderers.ffmpeg import ffmpeg_version, validation_path
+        product, version, marker, schema = "FFmpeg", ffmpeg_version(), validation_path(), 1
     with tempfile.TemporaryDirectory(prefix="pmv-smoke-") as folder:
         root = Path(folder)
         song = root / "song.wav"
@@ -38,7 +57,7 @@ def main(automated=False, progress=None, limit=None):
                     work.mkdir()
                     options = {"style": style, "layout": layout, "sourceAudio": mode,
                                "pacing": 0.5, "beatAdherence": 0.8, "minClipSeconds": 1,
-                               "maxClipSeconds": 3, "saveProject": False, "transitionFamilies": ["cut", "dissolve"],
+                               "maxClipSeconds": 3, "saveProject": False, "outputCodec": "h264", "transitionFamilies": ["cut", "dissolve"],
                                "transitionIntensity": 0.35, "motionIntensity": 0.6,
                                "flashIntensity": 0.35 if style == "high-energy" else 0,
                                "glitchIntensity": 0.25 if style == "high-energy" else 0,
@@ -47,8 +66,11 @@ def main(automated=False, progress=None, limit=None):
                     audio = mix_audio(str(song), clips, options, str(work), 7)
                     width, height, fps = choose_format(sources, layout, options)
                     output = work / (name + ".mp4")
-                    render(clips, audio, str(output), width, height, fps, options, "", threading.Event(),
-                           lambda percent, message: print(f"{name}: {percent:.0f}% {message}"), require_validation=False)
+                    if not is_resolve:
+                        width, height = 640, 360
+                    print(f"Checking {name}", flush=True)
+                    render_fixture(clips, audio, output, width, height, fps, options, threading.Event(),
+                                   lambda percent, message: None)
                     media = probe(output)
                     streams = media["streams"]
                     video = next(s for s in streams if s["codec_type"] == "video")
@@ -99,25 +121,28 @@ def main(automated=False, progress=None, limit=None):
         mirror_clips = [Clip(90, str(pair), 0, 7, 0, 0, None, False),
                         Clip(5, sources[4]["path"], 0, 7, 0, 1, None, False),
                         Clip(90, str(pair), 0, 7, 0, 2, None, False, .5, (), None, True)]
-        render(mirror_clips, str(song), str(mirror_output), 1920, 1080, 30,
-               {"layout": "three-pane", "selectionMode": "face", "style": "rhythmic-polish",
-                "colorTreatment": "natural", "transitionFamilies": ["cut"]}, "", threading.Event(),
-               lambda percent, message: None, require_validation=False)
+        render_fixture(mirror_clips, str(song), mirror_output, 1920, 1080, 30,
+                       {"layout": "three-pane", "selectionMode": "face", "style": "rhythmic-polish",
+                        "outputCodec": "h264", "colorTreatment": "natural", "transitionFamilies": ["cut"]},
+                       threading.Event(), lambda percent, message: None)
         frame, _ = run(["ffmpeg", "-v", "error", "-ss", "1", "-i", str(mirror_output),
                         "-frames:v", "1", "-pix_fmt", "rgb24", "-f", "rawvideo", "-"])
         left = frame[(540 * 1920 + 480) * 3:(540 * 1920 + 480) * 3 + 3]
         right = frame[(540 * 1920 + 1760) * 3:(540 * 1920 + 1760) * 3 + 3]
         if left == right:
-            raise RuntimeError("Resolve did not visually mirror the repeated outside pane")
+            raise RuntimeError("The renderer did not visually mirror the repeated outside pane")
         checks.append({"name": "full-height-mirror", "output": str(mirror_output), "duration": probe(mirror_output)["format"]["duration"]})
         if progress:
             progress(len(checks), 22, "full-height-mirror")
         # The grid geometry and both Fusion expansion paths are required by
         # schema 4. Check rendered pixels, not merely accepted API properties.
-        landscape = [sources[3], sources[4], sources[5],
-                     {"id": 90, "path": str(pair)}]
+        fourth = root / "grid-source.mp4"
+        run(["ffmpeg", "-y", "-v", "error", "-f", "lavfi", "-i", "color=red:s=640x360:r=30:d=4",
+             "-c:v", "libx264", "-preset", "ultrafast", str(fourth)])
+        landscape = [sources[3], sources[4], sources[5], {"id": 91, "path": str(fourth)}]
         for role, expansion in (("grid", False), ("grid", True), ("three-pane", True)):
             name = role + ("-expansion" if expansion else "-tiles")
+            print(f"Checking {name}", flush=True)
             members = landscape if role == "grid" else sources[:3]
             expansion_pane = len(members) - 1
             fixtures = [Clip(int(source["id"]), source["path"], 0, 2, 0, index, None, False, .5,
@@ -130,10 +155,10 @@ def main(automated=False, progress=None, limit=None):
                                      layout_role="full-screen", expansion_from=expansion_pane,
                                      expansion_duration=.5, expansion_layout=role))
             output = root / (name + ".mp4")
-            render(fixtures, str(song), str(output), 640, 360, 30,
-                   {"layoutModes": [role, "full-screen"] if expansion else [role], "selectionMode": "center",
-                    "style": "rhythmic-polish", "colorTreatment": "natural", "transitionFamilies": ["cut"]},
-                   "", threading.Event(), lambda percent, message: None, require_validation=False)
+            render_fixture(fixtures, str(song), output, 640, 360, 30,
+                           {"layoutModes": [role, "full-screen"] if expansion else [role], "selectionMode": "center",
+                            "style": "rhythmic-polish", "outputCodec": "h264", "colorTreatment": "natural",
+                            "transitionFamilies": ["cut"]}, threading.Event(), lambda percent, message: None)
             def sample(seconds, x, y):
                 raw, _ = run(["ffmpeg", "-v", "error", "-ss", str(seconds), "-i", str(output),
                               "-frames:v", "1", "-pix_fmt", "rgb24", "-f", "rawvideo", "-"])
@@ -145,6 +170,9 @@ def main(automated=False, progress=None, limit=None):
             if any(max(pixel) < 65 for pixel in first) or len(set(first)) != len(centers):
                 raise RuntimeError(f"{name} did not render distinct visible cells: {first}")
             if expansion:
+                middle = [sample(2.2, x, y) for x, y in centers]
+                if len(set(middle)) < 2:
+                    raise RuntimeError(f"{name} lost the surrounding cells during its expansion: {middle}")
                 last = [sample(3, x, y) for x, y in centers]
                 if any(max(abs(a - b) for a, b in zip(pixel, last[0])) > 8 for pixel in last[1:]) or (
                         role == "three-pane" and last[0][2] < 80):
@@ -155,11 +183,17 @@ def main(automated=False, progress=None, limit=None):
                 progress(len(checks), 22, name)
         from creative_smoke import check_creative
         checks.extend(check_creative(root / "creative", (lambda percent, message: progress(22 + percent / 100 * 3, 25, message)) if progress else None))
-        print(json.dumps({"studio": resolve.GetProductName(), "version": resolve.GetVersionString(), "renders": checks}, indent=2))
-        print("Inspect beat cuts, transition smoothness, flash/glitch accents, crop edges, and audio peaks before cleanup.")
-        if automated or input("Type VALIDATED to enable this Resolve version: ").strip() == "VALIDATED":
-            VALIDATION.write_text(json.dumps({"product": resolve.GetProductName(), "version": resolve.GetVersionString(), "schema": VALIDATION_SCHEMA,
-                                              "renders": len(checks)}, indent=2), encoding="utf-8")
+        skipped = [] if is_resolve else [
+            {"name": "Resolve scripting and project library", "reason": "FFmpeg uses no Resolve installation"},
+            {"name": "Resolve validation marker and Fusion property checks", "reason": "Layout pixels are checked through FFmpeg"},
+        ]
+        print(json.dumps({"renderer": product, "version": version, "renders": checks, "skipped": skipped}, indent=2))
+        if automated or not is_resolve or input("Type VALIDATED to enable this Resolve version: ").strip() == "VALIDATED":
+            marker.parent.mkdir(parents=True, exist_ok=True)
+            marker.write_text(json.dumps({"product": product, "version": version, "schema": schema,
+                                          "renders": len(checks)}, indent=2), encoding="utf-8")
+        print(f"{product}: passed {len(checks)} compatibility fixtures")
+        return checks
 
 
 if __name__ == "__main__":

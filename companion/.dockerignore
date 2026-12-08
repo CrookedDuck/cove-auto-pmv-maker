@@ -1,0 +1,8 @@
+*
+!*.py
+!*.onnx
+!*_LICENSE.txt
+!requirements.txt
+!renderers/
+renderers/*
+!renderers/*.py

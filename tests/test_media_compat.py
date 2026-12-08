@@ -1,3 +1,4 @@
+import os
 import sys
 import tempfile
 import threading
@@ -10,9 +11,15 @@ sys.path.insert(0, str(Path(__file__).parents[1] / "companion"))
 from engine import Clip, probe, run
 from media_compat import prepare_resolve_clips, remux_rejected_containers
 import server
+import renderers.resolve as resolve_backend
 
 
 class MediaCompatibilityTests(unittest.TestCase):
+    def setUp(self):
+        backend = patch.dict(os.environ, {"PMV_RENDERER": "resolve"})
+        backend.start()
+        self.addCleanup(backend.stop)
+
     def test_selected_wmv_ranges_become_importable_h264_mp4(self):
         with tempfile.TemporaryDirectory() as root:
             source = Path(root) / "E030 - Sandra.WMV"
@@ -82,7 +89,7 @@ class MediaCompatibilityTests(unittest.TestCase):
                             patch.object(server, "audio_duration", return_value=2), \
                             patch.object(server, "beat_grid", return_value=[0, 2]), \
                             patch.object(server, "mix_audio", side_effect=mix), \
-                            patch.object(server, "run_resolve_worker", side_effect=worker), \
+                            patch.object(resolve_backend, "run_resolve_worker", side_effect=worker), \
                             patch("advanced_edit.edit_plan", return_value=[
                                 Clip(1, str(source), 0.5, 2, 0, 0, None, False)]):
                         server.do_job(job_id, payload)

@@ -12,7 +12,7 @@ import threading
 from dataclasses import replace
 from pathlib import Path
 
-from engine import run, probe
+from engine import log_command, run, probe
 from creative_pixels import (affine_motion, anamorphic, glow, interpolate, light_rays,
                              optical_flow_pair, outline_echo, person_mask, replace_sky,
                              sky_mask, swirly_bokeh, video_call, ease)
@@ -252,14 +252,15 @@ def _audio_filter(knots):
     return ";".join(filters + ["".join(labels) + f"concat=n={len(labels)}:v=0:a=1[audio]"])
 
 
-def prepare_creative_clips(clips, plans, options, folder, fps, cancel, progress):
+def prepare_creative_clips(clips, plans, options, folder, fps, cancel, progress, *, original_clips=None):
     import cv2
     import numpy as np
     folder = Path(folder)
     folder.mkdir(parents=True, exist_ok=True)
     result = []
     cache = {}
-    for index, (clip, plan) in enumerate(zip(clips, plans)):
+    originals = clips if original_clips is None else original_clips
+    for index, (clip, plan, original) in enumerate(zip(clips, plans, originals, strict=True)):
         if cancel.is_set():
             raise InterruptedError("Effects cancelled")
         key = json.dumps([clip.path, clip.source_start, clip.duration, plan], sort_keys=True)
@@ -267,7 +268,7 @@ def prepare_creative_clips(clips, plans, options, folder, fps, cancel, progress)
             result.append(replace(clip, path=cache[key], source_start=0))
             continue
         progress(40 + 10 * index / max(1, len(clips)), f"Animating shot {index + 1}/{len(clips)}: {plan['dominant'] or 'polish'} + {plan.get('look') or 'glow'}")
-        info = probe(clip.path)
+        info = probe(original.path)
         capture = cv2.VideoCapture(clip.path)
         source_fps = capture.get(cv2.CAP_PROP_FPS)
         if not capture.isOpened() or source_fps <= 0:
@@ -287,6 +288,7 @@ def prepare_creative_clips(clips, plans, options, folder, fps, cancel, progress)
         command = ["ffmpeg", "-y", "-v", "error", "-f", "rawvideo", "-pix_fmt", "bgr24", "-s", f"{w}x{h}",
                    "-r", str(fps), "-i", "-", "-an", "-c:v", "libx264", "-preset", "fast", "-crf", "16",
                    "-pix_fmt", "yuv420p", "-movflags", "+faststart", str(silent)]
+        log_command(command)
         done = threading.Event()
         with error_path.open("wb") as errors:
             process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=errors)
@@ -348,8 +350,8 @@ def prepare_creative_clips(clips, plans, options, folder, fps, cancel, progress)
         if any(stream["codec_type"] == "audio" for stream in info["streams"]) and options.get("sourceAudio", "mixed") != "muted":
             audio_graph = folder / f"shot-{index:05d}-audio.txt"
             audio_graph.write_text(_audio_filter(plan["knots"]), encoding="utf-8")
-            run(["ffmpeg", "-y", "-v", "error", "-i", str(silent), "-ss", str(clip.source_start),
-                 "-t", str(clip.duration), "-i", clip.path, "-filter_complex_script", str(audio_graph),
+            run(["ffmpeg", "-y", "-v", "error", "-i", str(silent), "-ss", str(original.source_start),
+                 "-t", str(original.duration), "-i", original.path, "-filter_complex_script", str(audio_graph),
                  "-map", "0:v", "-map", "[audio]", "-c:v", "copy", "-c:a", "aac", "-b:a", "192k",
                  "-t", str(count / fps), str(target)], cancel=cancel, timeout=180)
             silent.unlink()

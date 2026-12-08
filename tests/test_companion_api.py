@@ -1,3 +1,4 @@
+import os
 import json
 import gzip
 import sys
@@ -15,11 +16,17 @@ from urllib.request import Request, urlopen
 
 sys.path.insert(0, str(Path(__file__).parents[1] / "companion"))
 import server
+import renderers.resolve as resolve_backend
 import render_worker
 from engine import Clip
 
 
 class CompanionApiTests(unittest.TestCase):
+    def setUp(self):
+        backend = patch.dict(os.environ, {"PMV_RENDERER": "resolve"})
+        backend.start()
+        self.addCleanup(backend.stop)
+
     def test_health_is_passive_unless_launch_is_requested(self):
         resolve = types.SimpleNamespace(GetProductName=lambda: "DaVinci Resolve Studio", GetVersionString=lambda: "21.1.1")
         with patch.dict(server.DEPENDENCIES, {"state": "ready"}), patch.object(server.shutil, "which", return_value="tool"), patch.object(server, "connect", return_value=resolve) as connect:
@@ -64,7 +71,7 @@ class CompanionApiTests(unittest.TestCase):
 
                 def run():
                     try:
-                        server.run_resolve_worker([], "song.wav", "out.mp4", 1920, 1080, 30,
+                        resolve_backend.run_resolve_worker([], "song.wav", "out.mp4", 1920, 1080, 30,
                                                   {}, "", threading.Event(), progress, root,
                                                   worker_script=script, media_dir=Path(root) / "media")
                     except Exception as exc:
@@ -90,7 +97,7 @@ class CompanionApiTests(unittest.TestCase):
             script.write_text('import sys\nprint("Resolve import failed", file=sys.stderr)\nsys.exit(1)\n',
                               encoding="utf-8")
             with self.assertRaisesRegex(RuntimeError, "Resolve import failed"):
-                server.run_resolve_worker([], "song.wav", "out.mp4", 1920, 1080, 30,
+                resolve_backend.run_resolve_worker([], "song.wav", "out.mp4", 1920, 1080, 30,
                                           {}, "", threading.Event(), lambda *_: None, root,
                                           worker_script=script)
 
@@ -109,7 +116,7 @@ class CompanionApiTests(unittest.TestCase):
                 cancelled.set()
 
             with self.assertRaises(InterruptedError):
-                server.run_resolve_worker([], "song.wav", "out.mp4", 1920, 1080, 30,
+                resolve_backend.run_resolve_worker([], "song.wav", "out.mp4", 1920, 1080, 30,
                                           {}, "", cancelled, progress, root, worker_script=script)
 
     def test_gzipped_submission_retry_returns_original_job(self):

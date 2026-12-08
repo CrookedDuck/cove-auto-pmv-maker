@@ -16,6 +16,20 @@ Assert(PmvMakerExtension.ToHost("/media/music/song.wav", settings), @"E:\Music\s
 Assert(PmvMakerExtension.ToHost("/mediax/no.mp4", settings), "/mediax/no.mp4");
 Assert(PmvMakerExtension.ToCove(@"D:\Media\output\PMVMAKER_Multi.mp4", settings), "/media/output/PMVMAKER_Multi.mp4");
 
+var linux = new PmvSettings
+{
+    PathMappings = [new("/cove/media", "/mnt/nas/Media"), new("/cove/media/Music", "/mnt/nas/Audio")]
+};
+Assert(PmvMakerExtension.ToHost("/cove/media/Music/track.wav", linux), "/mnt/nas/Audio/track.wav");
+Assert(PmvMakerExtension.ToHost("/cove/media/video/a.mp4", linux), "/mnt/nas/Media/video/a.mp4");
+Assert(PmvMakerExtension.ToHost("/cove/Media/video/a.mp4", linux), "/cove/Media/video/a.mp4");
+Assert(PmvMakerExtension.ToHost("/cove/media-old/video/a.mp4", linux), "/cove/media-old/video/a.mp4");
+Assert(PmvMakerExtension.ToCove("/mnt/nas/Media/video/a.mp4", linux), "/cove/media/video/a.mp4");
+Assert(PmvMakerExtension.ToCove(@"/mnt/nas/Media/video/a\b.mp4", linux), @"/cove/media/video/a\b.mp4");
+var rootMap = new PmvSettings { PathMappings = [new("/cove", "/")] };
+Assert(PmvMakerExtension.ToHost("/cove", rootMap), "/");
+Assert(PmvMakerExtension.ToCove("/media", rootMap), "/cove/media");
+
 SourceSegment[] timed = [new(1, 0, 10, 10, "A"), new(2, 4, 6, 20, "B"), new(3, 8, 12, null, null)];
 var included = SegmentSelection.Apply(timed, timed, "include", [10]);
 if (included.Count != 1 || included[0].Id != 1) throw new Exception("Include must use selected timed tags only.");

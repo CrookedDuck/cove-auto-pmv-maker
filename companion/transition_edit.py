@@ -13,7 +13,7 @@ import cv2
 import numpy as np
 
 from creative_pixels import affine_motion, ease, interpolate, optical_flow_pair
-from engine import Clip, layout_modes
+from engine import log_command, Clip, layout_modes
 
 TRANSITIONS = ("slideTransitions", "zoomTransitions", "shakeTransitions", "blurTransitions", "smoothMorph")
 
@@ -197,10 +197,11 @@ def encode_frames(path, frames, width, height, fps, cancel):
     log = path.with_suffix('.log')
     done = threading.Event()
     with log.open('wb') as errors:
-        process = subprocess.Popen(['ffmpeg', '-y', '-v', 'error', '-f', 'rawvideo', '-pix_fmt', 'bgr24',
+        command = ['ffmpeg', '-y', '-v', 'error', '-f', 'rawvideo', '-pix_fmt', 'bgr24',
             '-s', f'{width}x{height}', '-r', str(fps), '-i', '-', '-an', '-c:v', 'libx264',
-            '-preset', 'fast', '-crf', '16', '-pix_fmt', 'yuv420p', '-movflags', '+faststart', str(path)],
-            stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=errors)
+            '-preset', 'fast', '-crf', '16', '-pix_fmt', 'yuv420p', '-movflags', '+faststart', str(path)]
+        log_command(command)
+        process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=errors)
         def watch():
             while not done.wait(.2):
                 if cancel.is_set():
@@ -224,8 +225,10 @@ def encode_frames(path, frames, width, height, fps, cancel):
     log.unlink(missing_ok=True)
 
 
-def prepare_transitions(clips, beats, options, folder, width, height, fps, cancel, progress):
-    plans = plan_transitions(clips, beats, options, fps)
+def prepare_transitions(clips, beats, options, folder, width, height, fps, cancel, progress, *,
+                        native_families=(), plans=None):
+    if plans is None:
+        plans = plan_transitions(clips, beats, options, fps)
     if not plans:
         return [], []
     folder = Path(folder)
@@ -235,6 +238,9 @@ def prepare_transitions(clips, beats, options, folder, width, height, fps, cance
         for index, plan in enumerate(plans):
             if cancel.is_set():
                 raise InterruptedError('Transitions cancelled')
+            if plan["family"] in native_families:
+                receipts.append(dict(plan, native=True))
+                continue
             cut = plan['cut']
             # Snapshots choose the shots on either side; frame reads still move
             # through each selected shot and clamp only the short extra handle.

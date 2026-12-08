@@ -678,7 +678,7 @@ public sealed class PmvMakerExtension : IExtension, IUIExtension, IApiExtension,
             projectFolder = string.IsNullOrWhiteSpace(settings.ProjectFolder) ? "" : ToHost(settings.ProjectFolder, settings),
             skipSetupChecks = settings.SkipSetupChecks
         };
-        progress.Report(0.02, "Submitting edit to Resolve Studio companion");
+        progress.Report(0.02, "Submitting edit to the render companion");
         var submitted = await SubmitJobWithRetryAsync(settings, payload, logger, ct);
         logger.LogInformation("[PMV {CompanionJobId}] Companion accepted render job", submitted.Id[..Math.Min(8, submitted.Id.Length)]);
         long eventCursor = 0;
@@ -1144,17 +1144,36 @@ public sealed class PmvMakerExtension : IExtension, IUIExtension, IApiExtension,
     private static string Map(string path, IEnumerable<(string From, string To)> mappings)
     {
         foreach (var (from, to) in mappings.OrderByDescending(m => m.From.Length))
-            if (IsAtOrBelow(path, from))
-            {
-                var slash = to.StartsWith('/') ? '/' : '\\';
-                var suffix = path[from.TrimEnd('/', '\\').Length..].Replace('/', slash).Replace('\\', slash);
-                return to.TrimEnd('/', '\\') + suffix;
-            }
+        {
+            if (string.IsNullOrEmpty(from) || string.IsNullOrEmpty(to) || !IsAtOrBelow(path, from))
+                continue;
+            var fromPosix = from.StartsWith('/');
+            var toPosix = to.StartsWith('/');
+            var sourceRoot = fromPosix ? from.TrimEnd('/') : from.TrimEnd('/', '\\');
+            var targetRoot = toPosix ? to.TrimEnd('/') : to.TrimEnd('/', '\\');
+            var suffix = path[sourceRoot.Length..];
+            if (fromPosix && !toPosix)
+                suffix = suffix.Replace('/', '\\');
+            else if (!fromPosix)
+                suffix = toPosix ? suffix.Replace('\\', '/') : suffix.Replace('/', '\\');
+            if (suffix.Length == 0 && (targetRoot.Length == 0 || targetRoot.EndsWith(':')))
+                return toPosix ? "/" : targetRoot + "\\";
+            return targetRoot + suffix;
+        }
         return path;
     }
+
     private static bool IsAtOrBelow(string path, string root)
     {
-        var a = path.TrimEnd('/', '\\'); var b = root.TrimEnd('/', '\\');
-        return a.Equals(b, StringComparison.OrdinalIgnoreCase) || a.StartsWith(b + "/", StringComparison.OrdinalIgnoreCase) || a.StartsWith(b + "\\", StringComparison.OrdinalIgnoreCase);
+        if (root.StartsWith('/'))
+        {
+            var prefix = root.TrimEnd('/');
+            return path.TrimEnd('/').Equals(prefix, StringComparison.Ordinal)
+                || path.StartsWith(prefix + "/", StringComparison.Ordinal);
+        }
+        var normalizedPath = path.Replace('/', '\\').TrimEnd('\\');
+        var normalizedRoot = root.Replace('/', '\\').TrimEnd('\\');
+        return normalizedPath.Equals(normalizedRoot, StringComparison.OrdinalIgnoreCase)
+            || normalizedPath.StartsWith(normalizedRoot + "\\", StringComparison.OrdinalIgnoreCase);
     }
 }

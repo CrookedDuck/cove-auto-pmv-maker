@@ -6,17 +6,32 @@ import math
 import os
 import random
 import re
+import shlex
 import statistics
 import subprocess
 import sys
 import tempfile
 import time
 import wave
+from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
 
 
-def run(args, *, cancel=None, timeout=None, **kwargs):
+COMMAND_LOG = ContextVar("command_log", default=None)
+
+
+def log_command(args):
+    callback = COMMAND_LOG.get()
+    if callback and Path(args[0]).stem.lower() in ("ffmpeg", "ffprobe"):
+        callback(shlex.join(map(str, args)))
+
+
+def run(args, *, cancel=None, timeout=None, log=True, **kwargs):
+    if log:
+        log_command(args)
+    if cancel is not None and cancel.is_set():
+        raise InterruptedError("Job cancelled")
     process = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, **kwargs)
     deadline = time.monotonic() + timeout if timeout is not None else None
     try:
@@ -43,8 +58,8 @@ def run(args, *, cancel=None, timeout=None, **kwargs):
     return out, err
 
 
-def probe(path):
-    out, _ = run(["ffprobe", "-v", "error", "-show_streams", "-show_format", "-of", "json", str(path)])
+def probe(path, *, cancel=None):
+    out, _ = run(["ffprobe", "-v", "error", "-show_streams", "-show_format", "-of", "json", str(path)], cancel=cancel)
     return json.loads(out)
 
 
@@ -310,7 +325,7 @@ def output_stem(sources, clips, launch_name=None):
     return "PMVMAKER_" + sanitize("_".join(sorted(common_tags)) if common_tags else "Multi")
 
 
-def reserve_output(folder, stem, project_folder="", save_project=False):
+def reserve_output(folder, stem, project_folder="", save_project=False, *, sidecars=()):
     os.makedirs(folder, exist_ok=True)
     for index in range(100000):
         path = Path(folder) / (stem + (f"({index})" if index else "") + ".mp4")
@@ -321,7 +336,8 @@ def reserve_output(folder, stem, project_folder="", save_project=False):
         except FileExistsError:
             continue
         project_path = Path(project_folder or folder) / (path.stem + ".drp")
-        if path.exists() or save_project and project_path.exists():
+        if (path.exists() or save_project and project_path.exists()
+                or any(path.with_suffix(suffix).exists() for suffix in sidecars)):
             marker.unlink(missing_ok=True)
             continue
         return str(path), marker

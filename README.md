@@ -1,21 +1,23 @@
 # Auto PMV Maker for Cove
 
-Creates song-led PMVs from Cove videos using **DaVinci Resolve Studio** on the signed-in Windows desktop. With native Windows Cove, the extension starts its bundled companion automatically in the same desktop session. Docker uses the included external companion. Master video files are read in place; the companion only writes temporary audio and analysis data.
+Creates song-led PMVs from Cove videos with an FFmpeg companion on Linux or a DaVinci Resolve Studio companion on Windows. Native Windows Cove starts the bundled companion in the same desktop session. Cove in Docker connects to an external companion. The companion reads source videos in place.
 
-## Setup
+## Windows setup
+
+See [Running on Linux](#running-on-linux) for the FFmpeg companion and for Cove on a NAS.
 
 After local scripting is enabled once in Resolve Studio, PMV jobs start Resolve automatically when it is closed and wait up to two minutes for the scripting connection.
 
 1. Install Resolve Studio, FFmpeg/FFprobe, and Python 3.11+ on the Windows PC. Open Resolve and enable local external scripting in **Preferences Ã¢â€ â€™ System Ã¢â€ â€™ General**. The companion installs missing Python packages (`yt-dlp`, OpenCV, and PySceneDetect) on first launch. If automatic installation fails, run `py -3 -m pip install -r companion/requirements.txt` from the extracted companion ZIP.
 2. Install `AutoPmvMaker.zip` from the [releases page](https://github.com/jiwenjimiran/cove-auto-pmv-maker/releases) using **Cove Settings Ã¢â€ â€™ Extensions Ã¢â€ â€™ Install from URL** or **Install from ZIP**. For a source checkout, run `npm install` in `frontend`, then `powershell -File scripts/package.ps1` from the repository root to build both ZIPs.
-3. In **Auto PMV Maker - Setup required**, click **Check Resolve**, then **Run Resolve compatibility check**. The job settings appear when both pass. You can choose **Skip setup checks** on first setup to open settings immediately; the choice is saved. PMV jobs still check Resolve and all media paths before rendering. Cove extracts the bundled companion, starts it hidden, and manages its private connection token. The optional compatibility check renders 19 short fixtures and saves the result for this Resolve version.
+3. In **Auto PMV Maker - Setup required**, click **Check renderer**, then **Run renderer compatibility check**. The job settings appear when both pass. You can choose **Skip setup checks** on first setup to open settings immediately; the choice is saved. PMV jobs still check Resolve and all media paths before rendering. Cove extracts the bundled companion, starts it hidden, and manages its private connection token. The optional compatibility check renders 25 short fixtures and saves the result for this Resolve version.
    Choose the output folder from Cove's video library tree. Music and optional project folders use an inline filesystem tree inside Cove; Project folder is under Advanced settings. You can also choose and upload a backing song directly in Create PMV without configuring a music folder. Information popovers close when clicked outside.
 4. For Windows Docker, choose **External**, click **Download Windows companion**, extract it on the Resolve PC, and run `Start Companion Docker.cmd`. Enter the displayed URL and token in Cove and add container-to-Windows path mappings for each media root and the output folder. The output folder must be readable by Cove for scan import. Limit TCP 8765 in Windows Firewall to Docker's network.
    Save the companion connection and mappings before browsing music or project folders. Choose output from Cove's video library tree.
 
 The automatic mode uses the companion bundled with the installed extension, so updating the extension updates that companion. In external mode, update the companion ZIP after upgrading the extension. The companion ZIP is also published separately for PCs that cannot access Cove's settings page.
 
-The current Cove UI needs [the included host patch](patches/cove-ui.patch) for performer/studio/tag/segment bulk actions and detail Videos-tab actions. It is already applied to the sibling `cove` checkout in this workspace; another sibling checkout can run `git apply ../cove-auto-pmv-maker/patches/cove-ui.patch` from its root, then rebuild the Cove UI. Installing the extension ZIP alone does not change Cove's own Segments selection bar.
+The current Cove UI needs [the included host patch](patches/cove-ui.patch) for performer/studio/tag/segment bulk actions and detail Videos-tab actions. A sibling Cove checkout can run `git apply ../cove-auto-pmv-maker/patches/cove-ui.patch` from its root, then rebuild the Cove UI. Installing the extension ZIP alone does not change Cove's own Segments selection bar.
 
 The Resolve compatibility check is available from Cove settings after setup and after each Resolve version change. It checks the output format, duration, audio stream, and three-pane colors. Manual inspection of transition quality and beat timing is still needed before relying on the first Studio installation. The companion health endpoint checks scripting access and FFmpeg. Cove checks the output folder setting before accepting an order. Companion health, media access, and export checks run inside the queued job before rendering, even when setup checks were skipped.
 
@@ -103,3 +105,71 @@ The compatibility check now includes three creative-effect fixtures (25 fixtures
 Run `python -m unittest discover tests`, `python -m py_compile companion/*.py`, `dotnet run --project tests/PathChecks/PathChecks.csproj`, `dotnet run --project tests/EndpointChecks/EndpointChecks.csproj`, `dotnet run --project tests/LocalCompanionChecks/LocalCompanionChecks.csproj`, `dotnet build src/PmvMaker/PmvMaker.csproj`, and `cd frontend; npm run build`.
 
 Resolve starts only when you create a PMV or explicitly run the compatibility check. Opening settings, checking connection status, and polling validation status never launch Resolve.
+
+## Running on Linux
+
+The Linux companion defaults to FFmpeg. Use Python 3.11 or newer and install an FFmpeg build with ffprobe, libx264, libx265, and libsvtav1. Windows still defaults to Resolve Studio. Set `PMV_RENDERER=ffmpeg` or `PMV_RENDERER=resolve` to choose explicitly.
+
+### Native desktop
+
+Run these commands from the extension repository on the computer that will render:
+
+```sh
+python3 -m venv companion/.venv
+companion/.venv/bin/python -m pip install -r companion/requirements.txt
+./companion/start-companion.sh
+```
+
+The launcher listens on `127.0.0.1:8765` and stores a persistent token in `${XDG_CONFIG_HOME:-$HOME/.config}/cove-pmv-maker/token`. You can supply an existing token with `COVE_PMV_TOKEN` and set a different bind address with `COVE_PMV_HOST` or `--host`. Enter the token in Cove’s **External** companion settings, then run **Check renderer** and **Run renderer compatibility check**. FFmpeg saves its validation marker in `PMV_STATE_DIR`, or under `${XDG_STATE_HOME:-$HOME/.local/state}/cove-pmv-maker` by default.
+
+For a systemd user service, place the checkout at `~/.local/share/cove-auto-pmv-maker` or edit the two installation paths in `companion/cove-pmv-maker.service`. Copy the unit into `~/.config/systemd/user/`, put any bind/encoder overrides in `~/.config/cove-pmv-maker/environment`, then run:
+
+```sh
+systemctl --user daemon-reload
+systemctl --user enable --now cove-pmv-maker
+```
+
+### Cove on Synology, companion on a desktop
+
+1. Mount the NAS media share on the desktop, for example at `/mnt/synology/media`. Give the companion access to source files and write permission for the chosen output directory.
+2. Start the companion with `COVE_PMV_HOST` set to the desktop’s LAN IP. In Cove select **External**, enter `http://DESKTOP_IP:8765`, and enter the token. Allow inbound TCP 8765 on the desktop only from the NAS address as seen by the desktop. Keep the port off public interfaces.
+3. Save a path mapping from the path **inside the Cove container** to the path visible to the companion. For a Cove library at `/media/videos` and the example desktop mount, use:
+
+   ```json
+   [{"containerPrefix":"/media","hostPrefix":"/mnt/synology/media"}]
+   ```
+
+   Use Cove paths in its folder settings, such as `/media/videos/PMVs` for output. The companion writes the corresponding file under `/mnt/synology/media/videos/PMVs`, and Cove scans the original container path. Add another mapping if the music folder uses a different mount. POSIX path matching is case-sensitive.
+
+If the desktop runs Windows, set `$env:PMV_RENDERER = "ffmpeg"` in PowerShell before starting `Start-Companion.ps1 -Docker`. Use a Windows share path such as `Z:\Media` as the mapping’s companion prefix, and escape the backslash in JSON.
+
+On an RTX 2070 Super, use `PMV_HW_ENCODER=nvenc` and choose H.264 or H.265 for GPU encoding. This card has no AV1 encoder, so AV1 falls back to CPU via `libsvtav1`. The current ONNX face detection, face matching, and person segmentation run through OpenCV on the desktop CPU. NVENC accelerates the final encode. You can inspect the chosen encoder for each codec with **Check renderer**.
+
+### Docker companion
+
+Build with the `companion/` directory as context. Create a private `pmv.env` file with `COVE_PMV_TOKEN` set to a random value of at least 24 characters. Create the host state directory before starting the container and give UID 1000 write access to it and the export directory.
+
+```sh
+docker build -t cove-pmv-companion companion
+docker run --rm --name cove-pmv-companion \
+  --env-file pmv.env -p 127.0.0.1:8765:8765 \
+  -v /mnt/synology/media:/media \
+  -v /var/lib/cove-pmv-maker:/state \
+  cove-pmv-companion
+```
+
+For Cove and the companion on the same Docker network, join both containers to that network and set the Cove URL to `http://cove-pmv-companion:8765`. For Cove on the NAS and the companion container on the desktop, publish `DESKTOP_IP:8765:8765` and restrict the desktop firewall as above. Map the Cove and companion container paths to the same underlying share. The sample volume makes `/media` the companion’s prefix.
+
+For NVIDIA, install NVIDIA Container Toolkit on the desktop and add `--gpus all -e NVIDIA_DRIVER_CAPABILITIES=video,compute,utility -e PMV_HW_ENCODER=nvenc`. For VAAPI, add `--device /dev/dri:/dev/dri`, allow the container user to access the host render group, and set `PMV_HW_ENCODER=vaapi`. `PMV_VAAPI_DEVICE` defaults to `/dev/dri/renderD128`. The companion tests each enabled hardware encoder and falls back to software where the device or codec cannot encode. Use `PMV_HW_ENCODER=auto` to try NVENC, then VAAPI. Software AV1 defaults to `PMV_AV1_PRESET=6` and `PMV_AV1_CRF=30`.
+
+FFmpeg uses lossless intermediates on temporary storage. Set `TMPDIR` to a writable local drive with room for them. Set `PMV_KEEP_TEMP=1` to keep failed render intermediates and find their directory in the Cove order log.
+
+### Shotcut project from a generated video
+
+Select **Save Shotcut project (.mlt)** in the job options to save it beside the MP4. You can also export one after rendering:
+
+```sh
+companion/.venv/bin/python companion/shotcut.py '/path/to/generated.mp4'
+```
+
+Keep the MP4 and the MLT file together. Shotcut opens the rendered video as individually trimmable timeline clips and places the finished mix on an audio track. The exporter uses cut times from the adjacent `.settings.json` receipt when available. With only an MP4, it estimates cuts using scene detection. Use `--scene-threshold` to tune detection, or add `--edl generated.edl` for a CMX3600 video cut list. The effects and pane compositions remain baked into the video, so editing individual source layers requires the original source footage and edit plan.
