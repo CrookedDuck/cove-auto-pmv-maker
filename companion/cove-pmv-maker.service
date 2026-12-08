@@ -5,6 +5,7 @@ After=network-online.target
 [Service]
 Type=simple
 Environment=PMV_RENDERER=ffmpeg
+Environment="PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin"
 EnvironmentFile=-%h/.config/cove-pmv-maker/environment
 WorkingDirectory=%h/.local/share/cove-auto-pmv-maker
 ExecStart=%h/.local/share/cove-auto-pmv-maker/companion/start-companion.sh
