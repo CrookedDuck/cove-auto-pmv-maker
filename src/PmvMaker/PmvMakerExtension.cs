@@ -23,6 +23,7 @@ namespace Cove.PmvMaker;
 public sealed class PmvMakerExtension : IExtension, IUIExtension, IApiExtension, IStatefulExtension
 {
     public const string ExtensionId = "io.github.jiwenjimiran.auto-pmv-maker";
+    private const string SettingsTab = "auto-pmv-maker";
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
     private static readonly HashSet<string> AudioUploadExtensions = new(StringComparer.OrdinalIgnoreCase)
         { ".mp3", ".wav", ".flac", ".m4a", ".aac", ".ogg", ".opus", ".aiff" };
@@ -63,7 +64,11 @@ public sealed class PmvMakerExtension : IExtension, IUIExtension, IApiExtension,
 
     public UIManifest GetUIManifest() => new()
     {
-        SettingsPanels = [new UISettingsPanel($"{ExtensionId}:settings", "Auto PMV Maker", ExtensionId, "PmvSettingsPanel", 270, "extensions")],
+        // Its own entry under Settings → Extensions (route /settings/auto-pmv-maker),
+        // holding the panel, instead of a panel below the installed-extension list.
+        SettingsTabs = [new UISettingsTab(SettingsTab, "Auto PMV Maker", ExtensionId, Order: 270, Icon: "monitor",
+            Description: "Companion connection, renderer checks and default PMV settings.")],
+        SettingsPanels = [new UISettingsPanel($"{ExtensionId}:settings", "Auto PMV Maker", ExtensionId, "PmvSettingsPanel", 270, SettingsTab)],
         Actions =
         [
             new("pmv-video-bulk", "Create PMV", ExtensionId, "bulk", ["video"], "Clapperboard", HandlerName: "openPmv") { RequiredPermission = "videos.read" },
