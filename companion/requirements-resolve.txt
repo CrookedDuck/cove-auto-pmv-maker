@@ -1,2 +1,0 @@
--r requirements.txt
-# DaVinciResolveScript is installed with Resolve Studio, not from PyPI.
